@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "csrf-hunter"
+version = "1.0.0"
+description = "Authorized CSRF auditor: form discovery, token/SameSite/Origin checks, HackerOne-ready HTML PoC generation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Mosab Ammar Al Ahmed"}]
+keywords = ["csrf","web-security","bug-bounty","pentesting"]
+
+[project.scripts]
+csrf-hunter = "csrfhunter.cli:main"
+
+[tool.setuptools]
+packages = ["csrfhunter"]
