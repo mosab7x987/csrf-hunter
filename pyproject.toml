@@ -9,7 +9,7 @@ description = "Authorized CSRF auditor: form discovery, token/SameSite/Origin ch
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [{name = "Mosab Ammar Al Ahmed"}]
+authors = [{name = "Mosab Al Ahmed (مصعب الأحمد)"}]
 keywords = ["csrf","web-security","bug-bounty","pentesting"]
 
 [project.scripts]
