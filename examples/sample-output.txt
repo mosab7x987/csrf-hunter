@@ -1,0 +1,24 @@
+Target demo (built-in sample pages)
+Forms analyzed 5  Findings 7  Score 18/100  Grade F
+
+[CRITICAL] Missing anti-CSRF token — https://demo.example/account/email
+           POST form to https://demo.example/account/email has no anti-CSRF token field (email).
+           Fix: Add a per-session, unpredictable anti-CSRF token and validate it server-side on every state-changing request.
+[CRITICAL] Missing anti-CSRF token — https://demo.example/transfer
+           POST form to https://demo.example/transfer has no anti-CSRF token field (amount, to_account).
+           Fix: Add a per-session, unpredictable anti-CSRF token and validate it server-side on every state-changing request.
+[HIGH    ] State-changing action via GET — https://demo.example/account/delete
+           Form submits sensitive fields via GET to https://demo.example/account/delete; a simple <img> tag can trigger it cross-site.
+           Fix: Use POST for state changes and require an anti-CSRF token.
+[MEDIUM  ] Cookie without SameSite — https://demo.example/account
+           Cookie 'sessionid' is set without a SameSite attribute; browsers default to Lax, which still allows top-level GET CSRF.
+           Fix: Set SameSite=Lax or Strict on session cookies (plus Secure and HttpOnly).
+[LOW     ] Origin/Referer validation unverified — https://demo.example/account/email
+           No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
+           Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
+[LOW     ] Origin/Referer validation unverified — https://demo.example/transfer
+           No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
+           Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
+[LOW     ] Session cookie without HttpOnly — https://demo.example/account
+           Cookie 'sessionid' lacks HttpOnly.
+           Fix: Add HttpOnly to session cookies.
