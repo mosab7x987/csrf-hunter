@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f172a"/><stop offset="1" stop-color="#7f1d1d"/></linearGradient></defs>
+<rect width="1200" height="320" fill="url(#g)"/>
+<text x="70" y="140" font-family="Arial" font-size="76" font-weight="800" fill="#f8fafc">🎯 CSRF Hunter</text>
+<text x="74" y="205" font-family="Arial" font-size="30" fill="#fca5a5">Authorized CSRF auditor for bug bounty hunters</text>
+<text x="74" y="255" font-family="Arial" font-size="24" fill="#cbd5e1">Form discovery · Token / SameSite / Origin checks · HackerOne-ready PoCs</text>
+</svg>
