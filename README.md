@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![CSRF Hunter](assets/banner.svg)
 
 # 🎯 CSRF Hunter
