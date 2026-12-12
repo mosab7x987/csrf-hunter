@@ -100,7 +100,7 @@ python -m csrfhunter demo
 
 ## Author
 
-**Mosab Ammar Al Ahmed** — independent security researcher specializing in
+**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher specializing in
 CSRF, Android security and prompt injection. Active on HackerOne, Gray Swan
 (Winner's Circle) and Genbounty.
 
