@@ -12,7 +12,8 @@
 
 ## Features
 
-- 🕷️ **Bounded same-origin crawler** — depth/page limits, optional session cookie for authenticated areas (never forwarded across origins or over an https-to-http downgrade); same-origin external `.js`/`.mjs` scripts are also fetched (bounded, deduplicated) for static JSON-API signal analysis — cross-origin scripts are never fetched
+- 🕷️ **Bounded same-origin crawler** — depth/page limits, optional session cookie for authenticated areas (never forwarded across origins or over an https-to-http downgrade); same-origin external `.js`/`.mjs` scripts are also fetched (bounded, deduplicated) for static JSON-API/GraphQL signal analysis — cross-origin scripts are never fetched
+- 🔐 **Authenticated session cookie from the environment** — `--cookie-env` reads the cookie from `CSRF_HUNTER_SESSION_COOKIE` (or `--cookie-env VAR_NAME` for another variable), keeping it out of shell history and the process list. The value is scrubbed from every report and error message, even if the target echoes it back into a page; it is still stripped on cross-origin/downgrade redirects. `--cookie` still works but is visible in history/`ps`, so the env var is preferred (note it remains visible to child processes — use a test account and unset it afterwards)
 - 🔍 **Form & endpoint discovery** — every HTML form, method, action and field
 - 🛡️ **Defense checks**
   - Missing anti-CSRF token on POST/PUT/PATCH/DELETE forms (critical on email/password/transfer/delete), including forms that smuggle a mutating verb via a method-override field (`_method=DELETE` and friends) with no token
@@ -24,11 +25,14 @@
   - Broad token recognition: framework field names (Django `csrfmiddlewaretoken`, Rails `authenticity_token`, ASP.NET `__RequestVerificationToken`, WordPress `_wpnonce`, Drupal `form_token`, generic `_token`/`token`...; credential fields like `access_token` do not count) and `<meta name="csrf-token">` / `csrf-param` tags. A POST form with no token field on a page that exposes a meta token is reported as "meta token only" (JS may inject it as a header — unverified) instead of plain missing-token; weak/empty meta token values are flagged once per page
   - Origin/Referer-only protection flagged for manual verification
   - **JSON/API endpoint signals (heuristic notes, not confirmed findings):** candidate endpoints are discovered statically from inline and same-origin external scripts (`fetch`, `axios`, `$.ajax`/`$.post`, `XMLHttpRequest`, bare `/api/...` strings) and listed as an info-level inventory with their observed signals. A mutating call with a CORS-simple Content-Type (`text/plain` — including the browser default for a `JSON.stringify` string body — `application/x-www-form-urlencoded`, `multipart/form-data`) and no custom header (`X-Requested-With`, `X-CSRF-Token`, any `X-*`, `Authorization`; global `axios.defaults`/`$.ajaxSetup` headers count) is flagged medium/high; `application/json` with no custom header is an info note that protection relies on the server rejecting simple Content-Types; state-changing GET endpoints (`/api/items/3/delete`) are flagged. **No request is ever sent to a discovered endpoint** — a call site shows what the client sends, not what the server requires, so these are prompts for manual verification, never proof of a vulnerability
+  - **GraphQL mutation signals (static, not confirmed findings):** `mutation` operations are discovered in string literals of inline and same-origin external scripts, `<script type="application/graphql">` blocks, and HTML attribute values (e.g. a hidden `query` input), with operation name, root fields, and the endpoint/method/custom headers of the enclosing `fetch`/`axios`/`$.ajax` call or GraphQL client setup (Apollo `ApolloClient`/`createHttpLink`, urql `createClient`) when identifiable. Queries are ignored; mutations whose only discoverable endpoint is cross-origin are out of scope and not reported. A mutation with no custom header (`X-Requested-With`, CSRF token header, `Apollo-Require-Preflight`...) visible at the call site or in client setup is a low-severity static signal (medium with an observed simple Content-Type or when sent via GET). **No request is ever sent to a GraphQL endpoint** — the server may require a header/token, enforce `application/json`, reject GET mutations, or authenticate with `Authorization` instead of cookies, none of which script text can prove
+  - **Custom-header mitigation analysis:** custom headers (`X-Requested-With`, `X-CSRF-Token`/`X-XSRF-TOKEN`, any `X-*`, `Authorization`, `Apollo-Require-Preflight`) are collected from JSON/GraphQL call sites *and* from global setup in any of the page's same-origin scripts (`axios.defaults`, axios request interceptors, `$.ajaxSetup`, fetch wrappers, GraphQL client headers). A mutating JSON call or GraphQL mutation that sends one gets an info-level "mitigating signal" note linked to that endpoint/mutation, stating where the header is set: a simple cross-origin request cannot set a custom header without a CORS preflight, so it is a real defense *if* the server requires it — the client sending it does not prove the server checks it. Global headers only mitigate their own client (an axios interceptor does not cover a `fetch` call), and a call-site header does not mitigate other endpoints
   - **Token rotation check (`--check-token-rotation`):** fetches the target page twice in a row (GET only) and reports, per token, whether it rotated, stayed static, was empty, appeared/disappeared, or was absent from both fetches. Values are never printed. A static token is reported as info, not a vulnerability: per-session synchronizer tokens are normally stable by design — what matters is unpredictability, session binding and server-side validation, which two GETs cannot prove
   - **SameSite=Lax window note:** when a session cookie relies on `SameSite=Lax` (explicit, or absent and therefore Lax by browser default) and the same page exposes a state-changing GET without a token, an info note explains that Lax still sends the cookie on top-level cross-site GET navigations (and that Chrome sends freshly set Lax cookies on cross-site POSTs for roughly two minutes — the Lax+POST window, browser-dependent), so Lax alone does not protect that GET
 - 💥 **PoC drafts** — auto-submitting HTML proof-of-concept generated per vulnerable form
 - 📊 **Risk score 0–100 with grade A–F**, severity-ranked findings, concrete fix for each
 - 📄 **Terminal + JSON + SARIF 2.1.0 + dark HTML reports**, and a `--fail-on <severity>` CI gate (exit 1 when any finding is at that severity or higher)
+- 🔀 **Report diff (`--diff previous.json`)** — compares current findings against a previous `--json` report and prints **new / fixed / remaining** (identity = finding id + page + action + title, duplicates matched as a multiset; a severity change stays "remaining" with the old severity noted). The diff is embedded in a new `--json` report when both are given. Exit code is 1 when a *new* finding is high/critical, adjustable with `--diff-fail-on <severity>`; `--fail-on` remains an independent gate over all current findings
 - 🪶 **Zero dependencies** — Python 3.10+ standard library only
 
 ## Quick start
@@ -43,26 +47,38 @@ python -m csrfhunter demo
 # Audit a site you are authorized to test
 python -m csrfhunter scan https://target.example --i-am-authorized
 
-# Authenticated crawl + reports
+# Authenticated crawl + reports (cookie via environment, never printed)
+export CSRF_HUNTER_SESSION_COOKIE="sessionid=YOUR_TEST_ACCOUNT_SESSION"
 python -m csrfhunter scan https://target.example --i-am-authorized \
-  --cookie "sessionid=YOUR_TEST_ACCOUNT_SESSION" \
+  --cookie-env \
   --max-pages 50 --json report.json --html report.html
+unset CSRF_HUNTER_SESSION_COOKIE
+# (--cookie-env VAR_NAME reads another variable; --cookie still works
+#  but exposes the value in shell history and the process list)
 
 # CI gate + SARIF for code scanning + token-rotation check
 python -m csrfhunter scan https://target.example --i-am-authorized \
   --sarif report.sarif --fail-on high --check-token-rotation
 echo "exit code: $?"   # 1 if any finding is high or critical
+
+# Diff against the previous run's JSON report (new/fixed/remaining)
+python -m csrfhunter scan https://target.example --i-am-authorized \
+  --diff report.json --json report-new.json
+echo "exit code: $?"   # 1 if a *new* finding is high or critical
+                        # (--diff-fail-on medium|low|info to tighten)
 ```
 
 `--fail-on` accepts `critical|high|medium|low|info` and works on both
-`demo` and `scan`; without it the exit code is 0 unless the scan or a
-report write fails (1) or authorization/usage is refused (2).
+`demo` and `scan`; without it (and without `--diff`) the exit code is 0
+unless the scan or a report write fails (1) or authorization/usage is
+refused (2). `--diff` also works on both `demo` and `scan`; an unreadable
+or malformed previous report is a usage error (2) raised before crawling.
 
 ## Sample output (real demo run)
 
 ```text
 Target demo (built-in sample pages)
-Forms analyzed 5  Findings 11  Score 0/100  Grade F
+Forms analyzed 5  Findings 15  Score 0/100  Grade F
 
 [CRITICAL] Missing anti-CSRF token — https://demo.example/account/email
            POST form to https://demo.example/account/email has no anti-CSRF token field (email).
@@ -85,18 +101,30 @@ Forms analyzed 5  Findings 11  Score 0/100  Grade F
 [LOW     ] Origin/Referer validation unverified — https://demo.example/transfer
            No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
            Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
+[LOW     ] GraphQL mutation with no custom-header signal — https://demo.example/graphql
+           Mutation DeleteAccount is sent to POST https://demo.example/graphql with no custom header (X-Requested-With / CSRF token header / Apollo-Require-Preflight) visible at the call site or in GraphQL client setup. If the server accepts cookie-authenticated mutations without a header/token check (and, for application/json, also accepts a simple Content-Type), this is CSRF-able. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Fix: Require a custom header or anti-CSRF token server-side for mutations, reject simple Content-Types, and reject GET mutations.
 [LOW     ] Session cookie without HttpOnly — https://demo.example/account
            Cookie 'sessionid' lacks HttpOnly.
            Fix: Add HttpOnly to session cookies.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/account
-           Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain] | POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
+[INFO    ] Mutating JSON call relies on Content-Type enforcement (unverified) — https://demo.example/graphql
+           POST https://demo.example/graphql sends application/json with no custom header at the call site. That triggers a CORS preflight cross-origin, but only protects if the server rejects the same body sent as text/plain. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Verify the server rejects simple Content-Types here, or require a custom header / anti-CSRF token as well.
+[INFO    ] GraphQL mutations discovered in scripts (heuristic inventory) — https://demo.example/account
+           Candidate mutations: mutation DeleteAccount -> POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Fix: Review each mutation for a required custom header (e.g. Apollo-Require-Preflight or a CSRF token header), strict Content-Type enforcement, and rejection of GET mutations.
 [INFO    ] SameSite=Lax does not cover top-level GET state changes — https://demo.example/account
            Session cookie 'sessionid' uses no SameSite attribute (browsers default to Lax), and this page exposes a state-changing GET without a token. Lax still sends the cookie on top-level cross-site GET navigations, so Lax alone does not protect that GET; Chrome also sends freshly set Lax cookies on cross-site POSTs for about two minutes (Lax+POST window, browser-dependent). This is a context note, not a separate vulnerability.
            Fix: Require an anti-CSRF token (or SameSite=Strict) for state-changing requests; do not rely on Lax alone for GETs with side effects.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/settings
            Candidate endpoints: POST https://demo.example/api/settings/profile [fetch; custom header: X-CSRF-Token; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
+[INFO    ] Mutating JSON call sends a custom header (mitigating signal) — https://demo.example/api/settings/profile
+           POST https://demo.example/api/settings/profile sends a CSRF-specific header at the call site (X-CSRF-Token). A simple cross-origin request cannot set a custom header without triggering a CORS preflight, so *if* the server requires this header this is a real CSRF defense; the client sending it does not prove the server checks it. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Verify server-side that requests without the header are rejected; keep the header requirement on every state-changing endpoint.
 ```
 
 ## How it works
@@ -133,10 +161,38 @@ exactly how a careful hunter validates before reporting.
 - **JSON/API analysis is static and lexical.** Endpoints are matched by
   regex over script text (`fetch`/`axios`/`$.ajax`/XHR call sites and
   `/api/...` strings): dynamically built URLs, minified/obfuscated
-  bundles, framework wrappers and GraphQL operations can be missed or
-  misread, and Content-Type is sometimes an inferred framework/browser
-  default (labelled as such). No discovered endpoint is ever requested,
-  so server-side enforcement of headers/Content-Type is unverified.
+  bundles and framework wrappers can be missed or misread, and
+  Content-Type is sometimes an inferred framework/browser default
+  (labelled as such). No discovered endpoint is ever requested, so
+  server-side enforcement of headers/Content-Type is unverified.
+- **GraphQL analysis is static and lexical too.** Mutations are matched
+  by regex inside script string literals (plus `application/graphql`
+  blocks and HTML attribute values): operations built dynamically,
+  loaded from `.graphql` files at runtime, sent via persisted-query
+  hashes, or URL-encoded in a GET query string can be missed, and a
+  mutation-looking string in a comment or example can be a false
+  positive. Endpoint/header association is by enclosing call site or
+  client setup and can misattribute when several clients/endpoints are
+  mixed; an unidentifiable endpoint is reported as such. A GraphQL
+  `fetch` call also appears in the JSON-endpoint inventory, so one call
+  site can produce both a JSON and a GraphQL note.
+- **Custom-header mitigation is a signal, not proof.** Headers are
+  recognized by name and by common global-setup patterns
+  (`axios.defaults`/interceptors, `$.ajaxSetup`, fetch wrappers,
+  Apollo/urql client options); other wrappers or runtime header
+  injection can be missed, and a header set in a code path that never
+  runs for a given endpoint can be over-credited. Above all, the client
+  sending a header does not prove the server requires it.
+- **Diff identity is textual.** Findings are matched by id + page +
+  action + title, so renaming a page/endpoint or a title change between
+  tool versions shows up as one fixed + one new finding rather than
+  "remaining"; diffs are most meaningful between runs of the same
+  target with the same tool version.
+- **Environment cookies are not a vault.** `--cookie-env` keeps the
+  session cookie out of shell history, the process list and all
+  reports/errors, but it is still readable by child processes and by
+  anything that can read the process environment. Use a test account
+  and unset it when done.
 - **Token rotation is two GETs.** It cannot show whether the server
   validates the token, binds it to the session, or rotates it on login;
   a static value across two fetches is normal for per-session tokens.
@@ -146,7 +202,7 @@ exactly how a careful hunter validates before reporting.
 ## Roadmap
 
 - [ ] Active token validation (replay with empty/foreign token on test accounts)
-- [ ] Deeper JS bundle analysis (dynamic URLs, GraphQL)
+- [ ] Deeper JS bundle analysis (dynamic URLs, persisted GraphQL queries)
 - [ ] SameSite bypass checks beyond the Lax note (subdomain, schemeful site)
 - [ ] Arabic report template
 

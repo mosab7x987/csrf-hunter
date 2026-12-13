@@ -186,8 +186,8 @@ def _json_ids(script, url="https://x.example/p"):
     eps=discover_json_endpoints(_page(script), url)
     return eps, [x.id for x in analyze_json_endpoints(eps, url)]
 
-def test_version_is_1_3_0():
-    assert __version__=="1.3.0"
+def test_version_is_1_4_0():
+    assert __version__=="1.4.0"
 
 def test_json_fetch_simple_content_type_no_custom_header():
     eps, found=_json_ids(
@@ -212,7 +212,8 @@ def test_json_custom_header_is_a_protective_signal():
         "{'Content-Type':'application/json','X-CSRF-Token':tok},"
         "body:JSON.stringify({})})")
     assert eps[0].custom_headers==["X-CSRF-Token"]
-    assert found==["csrf-json-endpoints-discovered"]  # inventory only
+    assert found==["csrf-json-endpoints-discovered",
+                   "csrf-json-custom-header-mitigation"]
 
 def test_json_content_type_reliance_is_info_only():
     eps, found=_json_ids(
@@ -228,7 +229,8 @@ def test_json_axios_defaults_and_ajax_and_xhr():
         "axios.defaults.headers.common['X-Requested-With']='XMLHttpRequest';"
         "axios.post('/api/transfer',{amount:1});")
     assert eps[0].custom_headers==["X-Requested-With"]
-    assert found==["csrf-json-endpoints-discovered"]
+    assert found==["csrf-json-endpoints-discovered",
+                   "csrf-json-custom-header-mitigation"]
     eps, found=_json_ids(
         "$.ajax({url:'/api/profile',type:'POST',"
         "contentType:'application/x-www-form-urlencoded',data:{}});")
@@ -237,7 +239,8 @@ def test_json_axios_defaults_and_ajax_and_xhr():
         "var x=new XMLHttpRequest();x.open('DELETE','/api/items/3');"
         "x.setRequestHeader('X-CSRFToken',tok);x.send();")
     assert eps[0].method=="DELETE" and eps[0].custom_headers==["X-CSRFToken"]
-    assert found==["csrf-json-endpoints-discovered"]
+    assert found==["csrf-json-endpoints-discovered",
+                   "csrf-json-custom-header-mitigation"]
 
 def test_json_get_state_change_and_unknown_method_inventory_only():
     eps, found=_json_ids("fetch('/api/items/3/delete');")
@@ -341,7 +344,7 @@ def test_sarif_structure_and_redaction():
     assert log["version"]=="2.1.0" and "sarif-2.1.0" in log["$schema"]
     run=log["runs"][0]
     driver=run["tool"]["driver"]
-    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.3.0"
+    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.4.0"
     rule_ids={r["id"] for r in driver["rules"]}
     assert rule_ids=={x.id for x in found}
     assert len(run["results"])==len(found)
@@ -397,3 +400,354 @@ def test_rotation_and_script_fetch_against_local_server():
         assert "csrf-json-simple-content-type" in [x.id for x in found]
     finally:
         server.shutdown()
+
+# --- v1.4.0 ---
+import contextlib, io, os, tempfile
+from csrfhunter.analyzer import (analyze_graphql_mutations,
+                                 discover_custom_headers,
+                                 discover_graphql_mutations, is_csrf_header,
+                                 is_custom_header)
+from csrfhunter.cli import (SESSION_COOKIE_ENV, resolve_session_cookie,
+                            scrub_secrets)
+from csrfhunter.report import (diff_reports, diff_should_fail, format_diff,
+                               load_previous_findings, to_json)
+
+def _tmpdir(tmp_path=None):
+    return pathlib.Path(tmp_path) if tmp_path else pathlib.Path(
+        tempfile.mkdtemp())
+
+def test_env_cookie_resolution_and_errors_never_leak():
+    secret="sessionid=env-secret-value-123"
+    assert SESSION_COOKIE_ENV=="CSRF_HUNTER_SESSION_COOKIE"
+    assert resolve_session_cookie(
+        None, SESSION_COOKIE_ENV,
+        environ={SESSION_COOKIE_ENV: secret})==secret
+    assert resolve_session_cookie(
+        None, "MY_COOKIE", environ={"MY_COOKIE": secret})==secret
+    assert resolve_session_cookie(secret, None, environ={})==secret
+    assert resolve_session_cookie(None, None, environ={}) is None
+    for cookie, var, env in (
+            (secret, SESSION_COOKIE_ENV, {SESSION_COOKIE_ENV: secret}),
+            (None, "MISSING_VAR", {}),
+            (None, "EMPTY_VAR", {"EMPTY_VAR": "  "}),
+            (None, "NL_VAR", {"NL_VAR": secret+"\nInjected: x"})):
+        try:
+            resolve_session_cookie(cookie, var, environ=env); assert False
+        except ValueError as e:
+            assert secret not in str(e) and "env-secret-value-123" not in str(e)
+    # CLI: both flags / missing variable are usage errors (2), no leak.
+    err=io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert main(["scan","http://127.0.0.1:9/","--i-am-authorized",
+                     "--cookie",secret,"--cookie-env"])==2
+        assert main(["scan","http://127.0.0.1:9/","--i-am-authorized",
+                     "--cookie-env","CSRF_HUNTER_DEFINITELY_UNSET_VAR"])==2
+    assert secret not in err.getvalue()
+    assert "CSRF_HUNTER_DEFINITELY_UNSET_VAR" in err.getvalue()
+
+def test_scrub_secrets_removes_cookie_and_values():
+    cookie="sessionid=env-secret-value-123; theme=dark"
+    text=f"echo {cookie} and env-secret-value-123 end"
+    scrubbed=scrub_secrets(text, cookie)
+    assert "env-secret-value-123" not in scrubbed
+    assert "REDACTED" in scrubbed
+    assert scrub_secrets(text, None)==text
+
+def test_env_cookie_scan_local_server_never_leaks(tmp_path=None):
+    import http.server
+    secret="env-secret-value-123"
+    seen={}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            seen["cookie"]=self.headers.get("Cookie")
+            # The page echoes the cookie value back as a field name, so it
+            # would land in a finding detail without scrubbing.
+            body=(f'<html><body><form action="/account/email" method="POST">'
+                  f'<input name="{secret}"><input name="email"></form>'
+                  f'</body></html>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type","text/html")
+            self.send_header("Set-Cookie",
+                             "sessionid=1; Secure; HttpOnly; SameSite=Lax")
+            self.end_headers(); self.wfile.write(body)
+    server, base=_serve(Handler)
+    tmp=_tmpdir(tmp_path)
+    old=os.environ.get(SESSION_COOKIE_ENV)
+    os.environ[SESSION_COOKIE_ENV]=f"sessionid={secret}"
+    out, err=io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code=main(["scan",base+"/","--i-am-authorized","--cookie-env",
+                       "--max-pages","1","--max-depth","0",
+                       "--json",str(tmp/"r.json"),
+                       "--html",str(tmp/"r.html"),
+                       "--sarif",str(tmp/"r.sarif")])
+    finally:
+        server.shutdown()
+        if old is None: os.environ.pop(SESSION_COOKIE_ENV, None)
+        else: os.environ[SESSION_COOKIE_ENV]=old
+    assert code==0
+    assert seen["cookie"]==f"sessionid={secret}"  # authenticated crawl
+    assert secret not in out.getvalue() and secret not in err.getvalue()
+    assert "REDACTED" in out.getvalue()  # echoed value was scrubbed
+    for name in ("r.json","r.html","r.sarif"):
+        assert secret not in (tmp/name).read_text(), name
+
+def test_env_cookie_stripped_on_cross_origin_redirect_local():
+    import http.server
+    received={}
+    class Target(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            received["target_cookie"]=self.headers.get("Cookie")
+            body=b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type","text/html")
+            self.end_headers(); self.wfile.write(body)
+    target_server, target_base=_serve(Target)
+    class Source(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            if self.path=="/redir":
+                self.send_response(302)
+                self.send_header("Location", target_base+"/landing")
+                self.end_headers(); return
+            if self.path=="/self":
+                self.send_response(302)
+                self.send_header("Location","/landing")
+                self.end_headers(); return
+            received["self_cookie"]=self.headers.get("Cookie")
+            body=b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type","text/html")
+            self.end_headers(); self.wfile.write(body)
+    source_server, source_base=_serve(Source)
+    try:
+        from csrfhunter.crawler import fetch
+        cookie=resolve_session_cookie(
+            None, SESSION_COOKIE_ENV,
+            environ={SESSION_COOKIE_ENV:"sessionid=env-secret-value-123"})
+        fetch(source_base+"/redir", cookie=cookie)
+        # Different port = different origin: cookie must be stripped.
+        assert received["target_cookie"] is None
+        fetch(source_base+"/self", cookie=cookie)
+        assert received["self_cookie"]=="sessionid=env-secret-value-123"
+    finally:
+        source_server.shutdown(); target_server.shutdown()
+
+def _graphql(script, url="https://x.example/p"):
+    muts=discover_graphql_mutations(_page(script), url)
+    return muts, analyze_graphql_mutations(muts, url)
+
+def test_graphql_mutation_no_custom_header_is_static_signal():
+    muts, found=_graphql(
+        "fetch('/graphql',{method:'POST',headers:"
+        "{'Content-Type':'application/json'},body:JSON.stringify({query:"
+        "'mutation DeleteAccount { deleteAccount { id } }'})});"
+        "const Q=gql`query Me { me { id } }`;")
+    assert len(muts)==1  # the query is not a mutation
+    assert muts[0].operation_name=="DeleteAccount"
+    assert muts[0].root_fields==["deleteAccount"]
+    assert muts[0].endpoint=="https://x.example/graphql"
+    by_id={x.id:x for x in found}
+    assert by_id["csrf-graphql-mutation-no-custom-header"].severity=="low"
+    assert "not a confirmed vulnerability" in \
+        by_id["csrf-graphql-mutation-no-custom-header"].detail
+    assert "no request was sent" in \
+        by_id["csrf-graphql-mutation-no-custom-header"].detail
+    assert "csrf-graphql-mutations-discovered" in by_id
+
+def test_graphql_mutation_with_custom_header_mitigation():
+    muts, found=_graphql(
+        "fetch('/graphql',{method:'POST',headers:"
+        "{'Content-Type':'application/json','X-CSRF-Token':tok},"
+        "body:JSON.stringify({query:'mutation Pay { pay { id } }'})})")
+    assert muts[0].effective_headers==["X-CSRF-Token"]
+    ids=[x.id for x in found]
+    assert "csrf-graphql-mutation-no-custom-header" not in ids
+    mit=[x for x in found if x.id=="csrf-graphql-custom-header-mitigation"][0]
+    assert mit.severity=="info" and "does not prove" in mit.detail
+    # Apollo client setup header + gql template with variables.
+    muts, found=_graphql(
+        "const client=new ApolloClient({uri:'/graphql',headers:"
+        "{'Apollo-Require-Preflight':'true'}});"
+        "client.mutate({mutation:gql`mutation UpdateProfile($n:String!)"
+        "{ updateProfile(name:$n){ id } }`});")
+    assert len(muts)==1 and muts[0].operation_name=="UpdateProfile"
+    assert muts[0].root_fields==["updateProfile"]
+    assert "Apollo-Require-Preflight" in muts[0].effective_headers
+    assert "csrf-graphql-mutation-no-custom-header" not in \
+        [x.id for x in found]
+
+def test_graphql_cross_origin_excluded_external_and_html_included():
+    muts, _=_graphql(
+        "fetch('https://api.other.example/graphql',{method:'POST',"
+        "body:JSON.stringify({query:'mutation X { doThing }'})})")
+    assert muts==[]  # cross-origin endpoint: out of scope
+    muts=discover_graphql_mutations(
+        '<script src="/app.js"></script>', "https://x.example/p",
+        scripts=[{"url":"https://x.example/app.js",
+                  "content":"fetch('/graphql',{method:'POST',body:"
+                            "JSON.stringify({query:'mutation { "
+                            "deleteItem { id } }'})})"}])
+    assert len(muts)==1 and muts[0].operation_name==""
+    assert muts[0].root_fields==["deleteItem"]
+    assert "anonymous" in muts[0].label
+    muts=discover_graphql_mutations(
+        '<form action="/graphql" method="POST">'
+        '<input type="hidden" name="query" '
+        'value="mutation Wipe { wipeAll }"></form>'
+        '<script type="application/graphql">'
+        'mutation Purge { purgeCache }</script>',
+        "https://x.example/p")
+    assert {m.operation_name for m in muts}=={"Wipe","Purge"}
+
+def test_graphql_get_and_simple_content_type_escalate():
+    muts, found=_graphql(
+        "fetch('/graphql?query=mutation%20Delete%20{deleteItem}')")
+    # URL-encoded operation text is not decoded; use a plain GET call site:
+    muts, found=_graphql(
+        "fetch('/graphql',{method:'GET',headers:{},"
+        "body:'mutation Delete { deleteItem }'})")
+    get=[x for x in found if x.id=="csrf-graphql-mutation-via-get"]
+    assert get and get[0].severity=="medium"
+    muts, found=_graphql(
+        "fetch('/graphql',{method:'POST',headers:"
+        "{'Content-Type':'text/plain'},"
+        "body:JSON.stringify({query:'mutation Pay { pay }'})})")
+    f=[x for x in found
+       if x.id=="csrf-graphql-mutation-no-custom-header"][0]
+    assert f.severity=="medium" and "text/plain" in f.detail
+
+def test_global_custom_headers_mitigate_only_their_client():
+    html='<script src="/a.js"></script>'
+    scripts=[
+        {"url":"https://x.example/a.js",
+         "content":"axios.interceptors.request.use(c=>{"
+                   "c.headers['X-CSRF-Token']=tok;return c});"},
+        {"url":"https://x.example/b.js",
+         "content":"axios.post('/api/transfer',{amount:1});"
+                   "fetch('/api/notes',{method:'POST',headers:"
+                   "{'Content-Type':'text/plain'},body:'{}'});"}]
+    headers=discover_custom_headers(html, "https://x.example/p", scripts)
+    assert {"name":"X-CSRF-Token","client":"axios"} in headers["global"]
+    eps=discover_json_endpoints(html, "https://x.example/p", scripts)
+    by_url={e.url:e for e in eps}
+    assert by_url["https://x.example/api/transfer"].global_headers==\
+        ["X-CSRF-Token"]
+    assert by_url["https://x.example/api/notes"].global_headers==[]
+    found=analyze_json_endpoints(eps, "https://x.example/p")
+    mit=[x for x in found if x.id=="csrf-json-custom-header-mitigation"]
+    assert len(mit)==1 and "globally for axios" in mit[0].detail
+    assert "does not prove the server checks it" in mit[0].detail
+    # The fetch endpoint is still flagged: axios headers do not cross over.
+    assert any(x.id=="csrf-json-simple-content-type"
+               and x.action.endswith("/api/notes") for x in found)
+    assert is_custom_header("X-Requested-With")
+    assert is_custom_header("Apollo-Require-Preflight")
+    assert not is_custom_header("Content-Type")
+    assert is_csrf_header("X-CSRF-Token") and is_csrf_header("X-XSRF-TOKEN")
+    assert not is_csrf_header("X-Api-Version")
+
+def test_call_site_header_does_not_mitigate_other_endpoints():
+    eps, found=_json_ids(
+        "fetch('/api/a',{method:'POST',headers:"
+        "{'X-Requested-With':'XMLHttpRequest','Content-Type':'text/plain'},"
+        "body:'{}'});"
+        "fetch('/api/b',{method:'POST',headers:"
+        "{'Content-Type':'text/plain'},body:'{}'});")
+    found_objs=analyze_json_endpoints(eps)
+    mit=[x for x in found_objs
+         if x.id=="csrf-json-custom-header-mitigation"]
+    assert len(mit)==1 and mit[0].action.endswith("/api/a")
+    assert "X-Requested-With" in mit[0].detail
+    assert any(x.id=="csrf-json-simple-content-type"
+               and x.action.endswith("/api/b") for x in found_objs)
+
+def _finding(fid, sev, action, title=None):
+    return {"id":fid,"title":title or fid,"severity":sev,
+            "page_url":"https://x.example/","action":action,
+            "detail":"d","recommendation":"r","poc":""}
+
+def test_diff_new_fixed_remaining_and_severity_change():
+    previous=[_finding("a","high","https://x.example/a"),
+              _finding("b","low","https://x.example/b"),
+              _finding("c","medium","https://x.example/c"),
+              _finding("dup","info","https://x.example/d"),
+              _finding("dup","info","https://x.example/d")]
+    current=[_finding("a","critical","https://x.example/a"),  # sev changed
+             _finding("c","medium","https://x.example/c"),
+             _finding("dup","info","https://x.example/d"),
+             _finding("e","high","https://x.example/e")]     # new
+    diff=diff_reports(previous, current)
+    assert diff["summary"]=={"new":1,"fixed":2,"remaining":3}
+    assert [e["id"] for e in diff["new"]]==["e"]
+    assert {e["id"] for e in diff["fixed"]}=={"b","dup"}
+    changed=[e for e in diff["remaining"] if e["id"]=="a"][0]
+    assert changed["severity"]=="critical"
+    assert changed["previous_severity"]=="high"
+    assert diff_should_fail(diff, "high")
+    assert not diff_should_fail(diff, "critical")
+    assert diff_should_fail(diff, "info")
+    text=format_diff(diff)
+    assert "1 new, 2 fixed, 3 remaining" in text and "was HIGH" in text
+    empty=diff_reports([], [])
+    assert empty["summary"]=={"new":0,"fixed":0,"remaining":0}
+    assert not diff_should_fail(empty, "info")
+
+def test_diff_cli_exit_codes_and_json(tmp_path=None):
+    tmp=_tmpdir(tmp_path)
+    forms, findings=analyze_pages(DEMO_PAGES)
+    previous=_json.loads(to_json(forms, findings, "demo"))
+    exact=tmp/"exact.json"; exact.write_text(_json.dumps(previous))
+    out=io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert main(["demo","--diff",str(exact)])==0
+    assert "0 new, 0 fixed" in out.getvalue()
+    # Everything new (empty previous): new critical/high -> exit 1.
+    empty=tmp/"empty.json"; empty.write_text('{"findings": []}')
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        assert main(["demo","--diff",str(empty)])==1
+    # Only a new high finding: default gate (high) fails,
+    # --diff-fail-on critical passes.
+    trimmed=dict(previous)
+    trimmed["findings"]=[f for f in previous["findings"]
+                         if f["id"]!="csrf-get-state-change"]
+    trimmed_path=tmp/"trimmed.json"
+    trimmed_path.write_text(_json.dumps(trimmed))
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        assert main(["demo","--diff",str(trimmed_path)])==1
+        assert main(["demo","--diff",str(trimmed_path),
+                     "--diff-fail-on","critical"])==0
+    # Diff is embedded in a new JSON report.
+    new_json=tmp/"new.json"
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert main(["demo","--diff",str(trimmed_path),
+                     "--diff-fail-on","critical",
+                     "--json",str(new_json)])==0
+    embedded=_json.loads(new_json.read_text())["diff"]
+    assert embedded["summary"]["new"]==1
+    assert embedded["new"][0]["id"]=="csrf-get-state-change"
+    # Bad previous reports are usage errors, before any output report.
+    bad=tmp/"bad.json"; bad.write_text("not json")
+    wrong=tmp/"wrong.json"; wrong.write_text('{"x": 1}')
+    err=io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert main(["demo","--diff",str(bad)])==2
+        assert main(["demo","--diff",str(wrong)])==2
+        assert main(["demo","--diff",str(tmp/"missing.json")])==2
+    assert "previous report" in err.getvalue()
+    try:
+        load_previous_findings(str(bad)); assert False
+    except ValueError:
+        pass
+
+def test_demo_includes_graphql_and_mitigation_signals():
+    _, found=analyze_pages(DEMO_PAGES)
+    ids=[x.id for x in found]
+    assert "csrf-graphql-mutation-no-custom-header" in ids
+    assert "csrf-graphql-mutations-discovered" in ids
+    assert "csrf-json-custom-header-mitigation" in ids

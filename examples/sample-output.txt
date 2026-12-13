@@ -1,5 +1,5 @@
 Target demo (built-in sample pages)
-Forms analyzed 5  Findings 11  Score 0/100  Grade F
+Forms analyzed 5  Findings 15  Score 0/100  Grade F
 
 [CRITICAL] Missing anti-CSRF token — https://demo.example/account/email
            POST form to https://demo.example/account/email has no anti-CSRF token field (email).
@@ -22,15 +22,27 @@ Forms analyzed 5  Findings 11  Score 0/100  Grade F
 [LOW     ] Origin/Referer validation unverified — https://demo.example/transfer
            No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
            Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
+[LOW     ] GraphQL mutation with no custom-header signal — https://demo.example/graphql
+           Mutation DeleteAccount is sent to POST https://demo.example/graphql with no custom header (X-Requested-With / CSRF token header / Apollo-Require-Preflight) visible at the call site or in GraphQL client setup. If the server accepts cookie-authenticated mutations without a header/token check (and, for application/json, also accepts a simple Content-Type), this is CSRF-able. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Fix: Require a custom header or anti-CSRF token server-side for mutations, reject simple Content-Types, and reject GET mutations.
 [LOW     ] Session cookie without HttpOnly — https://demo.example/account
            Cookie 'sessionid' lacks HttpOnly.
            Fix: Add HttpOnly to session cookies.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/account
-           Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain] | POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
+[INFO    ] Mutating JSON call relies on Content-Type enforcement (unverified) — https://demo.example/graphql
+           POST https://demo.example/graphql sends application/json with no custom header at the call site. That triggers a CORS preflight cross-origin, but only protects if the server rejects the same body sent as text/plain. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Verify the server rejects simple Content-Types here, or require a custom header / anti-CSRF token as well.
+[INFO    ] GraphQL mutations discovered in scripts (heuristic inventory) — https://demo.example/account
+           Candidate mutations: mutation DeleteAccount -> POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Fix: Review each mutation for a required custom header (e.g. Apollo-Require-Preflight or a CSRF token header), strict Content-Type enforcement, and rejection of GET mutations.
 [INFO    ] SameSite=Lax does not cover top-level GET state changes — https://demo.example/account
            Session cookie 'sessionid' uses no SameSite attribute (browsers default to Lax), and this page exposes a state-changing GET without a token. Lax still sends the cookie on top-level cross-site GET navigations, so Lax alone does not protect that GET; Chrome also sends freshly set Lax cookies on cross-site POSTs for about two minutes (Lax+POST window, browser-dependent). This is a context note, not a separate vulnerability.
            Fix: Require an anti-CSRF token (or SameSite=Strict) for state-changing requests; do not rely on Lax alone for GETs with side effects.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/settings
            Candidate endpoints: POST https://demo.example/api/settings/profile [fetch; custom header: X-CSRF-Token; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
+[INFO    ] Mutating JSON call sends a custom header (mitigating signal) — https://demo.example/api/settings/profile
+           POST https://demo.example/api/settings/profile sends a CSRF-specific header at the call site (X-CSRF-Token). A simple cross-origin request cannot set a custom header without triggering a CORS preflight, so *if* the server requires this header this is a real CSRF defense; the client sending it does not prove the server checks it. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Verify server-side that requests without the header are rejected; keep the header requirement on every state-changing endpoint.

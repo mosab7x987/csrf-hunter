@@ -137,7 +137,8 @@ class _Parser(HTMLParser):
         elif tag=="script":
             src=a.get("src")
             self._script={"src":urljoin(self.base, src) if src else "",
-                          "text":""}
+                          "text":"",
+                          "type":(a.get("type") or "").strip().lower()}
             self.scripts.append(self._script)
     def handle_data(self, data):
         if self._script is not None:
@@ -168,7 +169,7 @@ def parse_meta_tokens(html, page_url=""):
             if m["name"] not in META_PARAM_NAMES]
 
 def parse_scripts(html, page_url=""):
-    """Script elements on a page: [{src (absolute, may be ''), text}]."""
+    """Script elements on a page: [{src (absolute, may be ''), text, type}]."""
     return _parse(html, page_url).scripts
 
 # --- token strength -------------------------------------------------------
@@ -411,7 +412,26 @@ def score(findings):
 
 SIMPLE_CONTENT_TYPES=("text/plain","application/x-www-form-urlencoded",
                       "multipart/form-data")
-_HEADER_RE=re.compile(r"""['"](X-[A-Za-z0-9][A-Za-z0-9-]*|Authorization|Content-Type)['"]\s*:""", re.I)
+_HEADER_RE=re.compile(
+    r"""['"](X-[A-Za-z0-9][A-Za-z0-9-]*|Authorization|Content-Type"""
+    r"""|Apollo-Require-Preflight|X-Apollo-Operation-Name)['"]\s*:""", re.I)
+# Non-X-* headers that still count as a custom-header signal: they cannot
+# be set by a simple cross-origin request without a CORS preflight.
+# Apollo-Require-Preflight / X-Apollo-Operation-Name are the headers
+# Apollo Server's CSRF prevention accepts.
+CUSTOM_HEADER_NAMES=frozenset({"authorization","apollo-require-preflight",
+                               "x-apollo-operation-name"})
+CSRF_HEADER_HINTS=("csrf","xsrf","requested-with","apollo-require-preflight",
+                   "antiforgery","requestverificationtoken")
+
+def is_custom_header(name):
+    n=(name or "").strip().lower()
+    return n.startswith("x-") or n in CUSTOM_HEADER_NAMES
+
+def is_csrf_header(name):
+    """Header name that specifically suggests a CSRF defense (vs any X-*)."""
+    n=(name or "").strip().lower()
+    return any(h in n for h in CSRF_HEADER_HINTS)
 _STR=r"""(?:'([^'\\]*)'|"([^"\\]*)"|`([^`\\]*)`)"""
 
 @dataclass
@@ -420,12 +440,22 @@ class JsonEndpoint:
     url: str                      # absolute, token query values redacted
     method: str = "UNKNOWN"
     source: str = "string"        # fetch/axios/ajax/xhr/string
-    custom_headers: list = field(default_factory=list)
+    custom_headers: list = field(default_factory=list)  # at the call site
+    global_headers: list = field(default_factory=list)  # set globally for
+    # this client elsewhere in the page's scripts (defaults/interceptor/
+    # fetch wrapper); a mitigating signal, still unverified server-side
     content_type: str = ""        # observed or framework-default inferred
     content_type_inferred: bool = False
     credentials: bool = False     # credentials:'include'/withCredentials
     same_origin: bool = True
     def to_dict(self): return asdict(self)
+    @property
+    def effective_headers(self):
+        """Call-site + globally-set custom headers, deduplicated."""
+        out=list(self.custom_headers)
+        for name in self.global_headers:
+            if name not in out: out.append(name)
+        return out
     @property
     def sensitive(self):
         tokens=[t for t in re.split(r"[^a-z]+", urlparse(self.url).path.lower()) if t]
@@ -465,6 +495,12 @@ def _headers_in(call):
     if re.search(r"(?<![\w-])Authorization\s*:", call) and \
             not any(n.lower()=="authorization" for n in names):
         names.append("Authorization")
+    # headers.set('X-CSRF-Token', ...) / headers['X-CSRF-Token'] = ...
+    for name in re.findall(
+            r"""headers\s*(?:\.\s*set\s*\(\s*|\[\s*)['"]([^'"]+)['"]""",
+            call, re.I):
+        if is_custom_header(name) and name not in names:
+            names.append(name)
     return names
 
 def _default_headers(text):
@@ -479,6 +515,73 @@ def _default_headers(text):
         for name in found:
             if name not in names: names.append(name)
     return names
+
+# Patterns that set a custom header for *every* request of one client,
+# wherever in the page's scripts they appear. The client tag matters:
+# an axios default does not mitigate a fetch() call and vice versa.
+_GLOBAL_HEADER_PATTERNS=(
+    ("axios", re.compile(r"axios\.defaults|axios\.interceptors\.request\.use")),
+    ("ajax", re.compile(r"(?:\$|jQuery)\.ajaxSetup")),
+    ("fetch", re.compile(
+        r"window\.fetch\s*=|globalThis\.fetch\s*="
+        r"|(?:const|let|var)\s+(?:originalFetch|_fetch|nativeFetch)\b")),
+    ("graphql", re.compile(
+        r"new\s+ApolloClient|createHttpLink|createUploadLink"
+        r"|new\s+Client\s*\(|createClient\s*\(")),
+)
+
+def global_custom_headers_in_text(text):
+    """[{name, client}] custom headers set globally in one script text.
+
+    Covers axios.defaults / request interceptors, $.ajaxSetup, fetch
+    wrappers that add a header, and GraphQL client setup (Apollo/urql
+    style `headers: {...}` near the client constructor). A header seen
+    only at one call site is *not* global and is not returned here.
+    """
+    out=[]; seen=set()
+    for client, pattern in _GLOBAL_HEADER_PATTERNS:
+        for m in pattern.finditer(text or ""):
+            window=text[m.start():m.start()+900]
+            found=_headers_in(window)
+            found+=re.findall(
+                r"\[\s*['\"](X-[A-Za-z0-9][A-Za-z0-9-]*)['\"]\s*\]\s*=",
+                window)
+            for name in found:
+                key=(client, name.lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"name":name,"client":client})
+    return out
+
+def _script_texts(html, page_url, scripts):
+    """[(base_url, text, type)] for inline + caller-supplied scripts."""
+    texts=[(page_url, s["text"], s.get("type",""))
+           for s in parse_scripts(html, page_url) if s.get("text")]
+    for s in scripts or []:
+        if isinstance(s, str):
+            texts.append((page_url, s, ""))
+        elif isinstance(s, dict):
+            texts.append((s.get("url") or page_url,
+                          s.get("content") or s.get("text") or "",
+                          (s.get("type") or "").lower()))
+    return texts
+
+def discover_custom_headers(html, page_url, scripts=None):
+    """Custom-header signals across a page's same-origin scripts.
+
+    Returns {"global": [{name, client}], "call_site": [names]}. Only
+    `global` headers are treated as applying beyond their own call site;
+    `call_site` is an inventory of every custom header name seen.
+    """
+    global_headers=[]; seen=set(); call_site=[]
+    for _base, text, _type in _script_texts(html, page_url, scripts):
+        for entry in global_custom_headers_in_text(text):
+            key=(entry["client"], entry["name"].lower())
+            if key not in seen:
+                seen.add(key); global_headers.append(entry)
+        for name in _headers_in(text):
+            if name not in call_site: call_site.append(name)
+    return {"global":global_headers, "call_site":call_site}
 
 def _endpoint(page_url, base_url, raw_url, method, source, call, defaults):
     raw=(raw_url or "").strip()
@@ -589,20 +692,26 @@ def discover_json_endpoints(html, page_url, scripts=None):
     strings (external script bodies the caller fetched). Inline <script>
     text is always scanned. No request is sent to any endpoint found.
     """
-    texts=[(page_url, s["text"]) for s in parse_scripts(html, page_url)
-           if s.get("text")]
-    for s in scripts or []:
-        if isinstance(s, str):
-            texts.append((page_url, s))
-        elif isinstance(s, dict):
-            texts.append((s.get("url") or page_url,
-                          s.get("content") or s.get("text") or ""))
+    texts=_script_texts(html, page_url, scripts)
+    # Headers set globally for a client in *any* of the page's scripts
+    # (e.g. an axios interceptor in a bundle) mitigate that client's
+    # call sites in other scripts; they do not cross clients.
+    globals_by_client={}
+    for _base, text, _type in texts:
+        for entry in global_custom_headers_in_text(text):
+            names=globals_by_client.setdefault(entry["client"], [])
+            if entry["name"] not in names: names.append(entry["name"])
     endpoints=[]; seen=set()
-    for base_url, text in texts:
+    for base_url, text, _type in texts:
         for ep in _discover_in_text(page_url, base_url, text):
             key=(ep.method, ep.url, ep.source)
             if key not in seen:
-                seen.add(key); endpoints.append(ep)
+                seen.add(key)
+                for name in globals_by_client.get(ep.source, []):
+                    if name not in ep.custom_headers \
+                            and name not in ep.global_headers:
+                        ep.global_headers.append(name)
+                endpoints.append(ep)
     return endpoints[:50]
 
 _JSON_LIMIT=("Static signal only: the call site shows what the client sends, "
@@ -619,6 +728,9 @@ def analyze_json_endpoints(endpoints, page_url=""):
         signals=[]
         if ep.custom_headers:
             signals.append("custom header: "+", ".join(ep.custom_headers))
+        if ep.global_headers:
+            signals.append("global "+ep.source+" header: "
+                           +", ".join(ep.global_headers))
         if ep.content_type:
             signals.append("content-type: "+ep.content_type+
                            (" (inferred default)" if ep.content_type_inferred else ""))
@@ -643,7 +755,7 @@ def analyze_json_endpoints(endpoints, page_url=""):
             out.append(Finding(
                 "csrf-json-get-state-change",
                 "State-changing JSON endpoint via GET",
-                "medium" if ep.custom_headers else "high",
+                "medium" if ep.effective_headers else "high",
                 page_url, ep.url,
                 f"Script calls GET {ep.url}, whose path suggests a '{verb}' "
                 "operation. A top-level cross-site navigation can trigger a "
@@ -651,7 +763,36 @@ def analyze_json_endpoints(endpoints, page_url=""):
                 "Use a mutating method with an anti-CSRF token or a required "
                 "custom header for state changes."))
             continue
-        if ep.method not in MUTATING_METHODS or ep.custom_headers:
+        if ep.method not in MUTATING_METHODS:
+            continue
+        if ep.effective_headers:
+            # Documented mitigating factor, not a clean bill of health:
+            # a simple cross-origin request cannot set a custom header
+            # without a CORS preflight, but the client sending one does
+            # not prove the server requires or checks it.
+            where=[]
+            if ep.custom_headers:
+                where.append("at the call site ("
+                             +", ".join(ep.custom_headers)+")")
+            if ep.global_headers:
+                where.append("globally for "+ep.source+" in the page's "
+                             "scripts ("+", ".join(ep.global_headers)+")")
+            csrf_named=[h for h in ep.effective_headers if is_csrf_header(h)]
+            kind=("a CSRF-specific header" if csrf_named
+                  else "a custom header")
+            out.append(Finding(
+                "csrf-json-custom-header-mitigation",
+                "Mutating JSON call sends a custom header (mitigating signal)",
+                "info", page_url, ep.url,
+                f"{ep.method} {ep.url} sends {kind} "
+                + " and ".join(where)+". A simple cross-origin request "
+                "cannot set a custom header without triggering a CORS "
+                "preflight, so *if* the server requires this header this "
+                "is a real CSRF defense; the client sending it does not "
+                "prove the server checks it. "+_JSON_LIMIT,
+                "Verify server-side that requests without the header are "
+                "rejected; keep the header requirement on every "
+                "state-changing endpoint."))
             continue
         if ep.content_type in SIMPLE_CONTENT_TYPES:
             out.append(Finding(
@@ -690,6 +831,316 @@ def analyze_json_endpoints(endpoints, page_url=""):
                 "statically. "+_JSON_LIMIT,
                 "Require a custom header or anti-CSRF token server-side and "
                 "verify it is actually checked."))
+    return out
+
+# --- GraphQL mutation signals (static, heuristic) --------------------------
+#
+# Mutations are read from string literals in inline / same-origin external
+# scripts, <script type="application/graphql"> blocks and HTML attribute
+# values (e.g. a hidden `query` input). No request is ever sent to a
+# GraphQL endpoint. A mutation with no custom header at its call site is
+# a static signal for manual verification, not a confirmed vulnerability:
+# the server may require a header/token, enforce application/json, use
+# Authorization instead of cookies, or reject simple Content-Types and
+# GET mutations, none of which script text can prove. Mutations whose
+# only discoverable endpoint is cross-origin are out of scope and are
+# not reported.
+
+_MUTATION_RE=re.compile(
+    r"\bmutation\b\s*([A-Za-z_][A-Za-z0-9_]*)?\s*"
+    r"(?:\([^)]*\))?\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*\{")
+
+@dataclass
+class GraphQLMutation:
+    page_url: str
+    operation_name: str = ""       # '' for an anonymous mutation
+    root_fields: list = field(default_factory=list)
+    endpoint: str = ""             # '' if not identifiable from scripts
+    method: str = "UNKNOWN"
+    source: str = "string"         # fetch/axios/ajax/xhr/graphql-client/html
+    custom_headers: list = field(default_factory=list)
+    global_headers: list = field(default_factory=list)
+    content_type: str = ""
+    @property
+    def effective_headers(self):
+        out=list(self.custom_headers)
+        for name in self.global_headers:
+            if name not in out: out.append(name)
+        return out
+    @property
+    def label(self):
+        if self.operation_name: return self.operation_name
+        if self.root_fields: return "anonymous ("+", ".join(self.root_fields)+")"
+        return "anonymous"
+    def to_dict(self): return asdict(self)
+
+def _root_fields(text, brace_pos):
+    """First-level field names inside the selection set at brace_pos."""
+    fields=[]; depth=0; i=brace_pos; n=len(text)
+    while i<n and len(fields)<5:
+        ch=text[i]
+        if ch=='"':
+            i+=1
+            while i<n and text[i]!='"':
+                if text[i]=="\\": i+=1
+                i+=1
+        elif ch=="{":
+            depth+=1
+        elif ch=="}":
+            depth-=1
+            if depth==0: break
+        elif ch=="(" and depth==1:
+            # argument list: skip to its matching ')'
+            parens=1; i+=1
+            while i<n and parens:
+                if text[i]=="(": parens+=1
+                elif text[i]==")": parens-=1
+                i+=1
+            continue
+        elif depth==1 and (ch.isalpha() or ch=="_"):
+            j=i
+            while j<n and (text[j].isalnum() or text[j]=="_"): j+=1
+            word=text[i:j]
+            k=j
+            while k<n and text[k] in " \t\r\n": k+=1
+            # `alias: field` — the alias is not the root field; fragment
+            # spreads (`... on Type`) are not root fields either.
+            if word not in ("on",) and not (k<n and text[k]==":") \
+                    and text[max(0,i-3):i]!="...":
+                if word not in fields: fields.append(word)
+            i=j; continue
+        i+=1
+    return fields
+
+def _mutations_in_fragment(fragment):
+    """[(operation_name, root_fields, offset)] in one string/fragment."""
+    out=[]
+    for m in _MUTATION_RE.finditer(fragment or ""):
+        out.append((m.group(1) or "",
+                    _root_fields(fragment, m.end()-1), m.start()))
+    return out
+
+def _graphql_calls(page_url, base_url, text):
+    """Call sites that could carry a GraphQL operation, with source spans.
+
+    A call qualifies if its URL path mentions graphql, its source text
+    contains a mutation, or it is GraphQL client setup (Apollo/urql).
+    """
+    calls=[]
+    def add(ep, start, call_len):
+        if ep is not None:
+            calls.append({"endpoint":ep, "start":start,
+                          "end":start+call_len})
+    for m in re.finditer(r"\bfetch\s*\(\s*"+_STR, text):
+        call=_call_text(text, text.index("(", m.start()))
+        ep=_endpoint(page_url, base_url, _first_str(m.groups()),
+                     _opt_str(call, ("method",)) or "GET", "fetch", call, [])
+        if ep and ("graphql" in urlparse(ep.url).path.lower()
+                   or "mutation" in call):
+            add(ep, m.start(), len(call)+20)
+    for m in re.finditer(
+            r"\baxios\s*(?:\.\s*(get|post|put|patch|delete|request))?\s*\(",
+            text):
+        call=_call_text(text, text.index("(", m.start()))
+        verb=(m.group(1) or "").upper()
+        url=_opt_str(call, ("url",))
+        if not url:
+            sm=re.search(r"\(\s*"+_STR, call)
+            url=_first_str(sm.groups()) if sm else ""
+        method=verb if verb and verb!="REQUEST" else (
+            _opt_str(call, ("method",)) or "GET")
+        ep=_endpoint(page_url, base_url, url, method, "axios", call, [])
+        if ep and ("graphql" in urlparse(ep.url).path.lower()
+                   or "mutation" in call):
+            add(ep, m.start(), len(call)+20)
+    for m in re.finditer(r"(?:\$|jQuery)\s*\.\s*(ajax|post|get)\s*\(", text):
+        call=_call_text(text, text.index("(", m.start()))
+        if m.group(1)=="ajax":
+            url=_opt_str(call, ("url",))
+            method=_opt_str(call, ("type","method")) or "GET"
+        else:
+            sm=re.search(r"\(\s*"+_STR, call)
+            url=_first_str(sm.groups()) if sm else ""
+            method="POST" if m.group(1)=="post" else "GET"
+        ep=_endpoint(page_url, base_url, url, method, "ajax", call, [])
+        if ep and ("graphql" in urlparse(ep.url).path.lower()
+                   or "mutation" in call):
+            add(ep, m.start(), len(call)+20)
+    # GraphQL client setup: new ApolloClient({uri, headers}),
+    # createHttpLink({uri, headers}), urql createClient({url, ...}).
+    for m in re.finditer(
+            r"(?:new\s+ApolloClient|createHttpLink|createUploadLink"
+            r"|createClient)\s*\(", text):
+        call=_call_text(text, text.index("(", m.start()))
+        url=_opt_str(call, ("uri","url"))
+        if not url: continue
+        ep=_endpoint(page_url, base_url, url, "POST", "graphql-client",
+                     call, [])
+        if ep is not None:
+            if not ep.content_type:
+                ep.content_type="application/json"
+                ep.content_type_inferred=True
+            add(ep, m.start(), len(call)+20)
+    return calls
+
+def discover_graphql_mutations(html, page_url, scripts=None):
+    """GraphQL mutations visible in a page's same-origin scripts/HTML.
+
+    Static only: no request is sent to any endpoint. Mutations tied to a
+    cross-origin endpoint are excluded (out of scope); a mutation whose
+    endpoint cannot be identified is reported with endpoint ''.
+    """
+    texts=_script_texts(html, page_url, scripts)
+    globals_by_client={}
+    for _base, text, _type in texts:
+        for entry in global_custom_headers_in_text(text):
+            names=globals_by_client.setdefault(entry["client"], [])
+            if entry["name"] not in names: names.append(entry["name"])
+    mutations=[]; seen={}
+    def record(op_name, root_fields, ep, source):
+        key=(op_name, tuple(root_fields))
+        if ep is not None and not ep.same_origin:
+            return  # cross-origin endpoint: out of scope
+        existing=seen.get(key)
+        if existing is not None:
+            # Prefer the record that knows its endpoint/headers.
+            if not existing.endpoint and ep is not None:
+                existing.endpoint=ep.url; existing.method=ep.method
+                existing.source=ep.source
+                existing.custom_headers=list(ep.custom_headers)
+                existing.content_type=ep.content_type
+            return
+        mut=GraphQLMutation(
+            page_url=page_url, operation_name=op_name,
+            root_fields=list(root_fields),
+            endpoint=ep.url if ep else "",
+            method=ep.method if ep else "UNKNOWN",
+            source=ep.source if ep else source,
+            custom_headers=list(ep.custom_headers) if ep else [],
+            content_type=ep.content_type if ep else "")
+        clients={mut.source, "graphql"}
+        for client in clients:
+            for name in globals_by_client.get(client, []):
+                if name not in mut.custom_headers \
+                        and name not in mut.global_headers:
+                    mut.global_headers.append(name)
+        seen[key]=mut; mutations.append(mut)
+    for base_url, text, stype in texts:
+        calls=_graphql_calls(page_url, base_url, text)
+        same_origin_calls=[c for c in calls if c["endpoint"].same_origin]
+        if "graphql" in stype:
+            fragments=[(text, 0)]
+        else:
+            fragments=[(_first_str(m.groups()), m.start())
+                       for m in re.finditer(_STR, text)]
+        for fragment, offset in fragments:
+            for op_name, root_fields, pos in _mutations_in_fragment(fragment):
+                at=offset+pos
+                ep=None
+                for c in calls:
+                    if c["start"]<=at<=c["end"]:
+                        ep=c["endpoint"]; break
+                if ep is None and len(calls)==1:
+                    ep=calls[0]["endpoint"]
+                elif ep is None and same_origin_calls:
+                    ep=same_origin_calls[0]["endpoint"]
+                elif ep is None and calls:
+                    ep=calls[0]["endpoint"]  # cross-origin only: excluded
+                record(op_name, root_fields, ep, "string")
+    # HTML attribute values, e.g. <input name="query" value="mutation {...}">
+    for m in re.finditer(
+            r"""(?:value|content|data-[\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+            html or "", re.I):
+        value=m.group(1) if m.group(1) is not None else m.group(2)
+        for op_name, root_fields, _pos in _mutations_in_fragment(value):
+            record(op_name, root_fields, None, "html")
+    return mutations[:50]
+
+_GRAPHQL_LIMIT=("Static signal only, not a confirmed vulnerability: no "
+                "request was sent to the GraphQL endpoint, and script text "
+                "cannot show whether the server requires a custom header "
+                "or token, enforces application/json, or authenticates "
+                "with Authorization instead of cookies. Confirm manually "
+                "with a test account before reporting.")
+
+def analyze_graphql_mutations(mutations, page_url=""):
+    """Heuristic notes for discovered GraphQL mutations."""
+    out=[]
+    if not mutations: return out
+    page_url=page_url or mutations[0].page_url
+    listed=[]
+    for mut in mutations[:8]:
+        signals=[]
+        if mut.effective_headers:
+            signals.append("custom header: "+", ".join(mut.effective_headers))
+        if mut.content_type:
+            signals.append("content-type: "+mut.content_type)
+        listed.append(
+            f"mutation {mut.label} -> {mut.method} "
+            f"{mut.endpoint or '(endpoint not identified)'} [{mut.source}"
+            +("; "+"; ".join(signals) if signals else "")+"]")
+    if len(mutations)>8:
+        listed.append(f"…and {len(mutations)-8} more")
+    out.append(Finding(
+        "csrf-graphql-mutations-discovered",
+        "GraphQL mutations discovered in scripts (heuristic inventory)",
+        "info", page_url, page_url,
+        "Candidate mutations: "+" | ".join(listed)+". "+_GRAPHQL_LIMIT,
+        "Review each mutation for a required custom header "
+        "(e.g. Apollo-Require-Preflight or a CSRF token header), strict "
+        "Content-Type enforcement, and rejection of GET mutations."))
+    for mut in mutations:
+        where=mut.endpoint or page_url
+        target=(f"{mut.method} {mut.endpoint}" if mut.endpoint
+                else "an unidentified (same-origin script) endpoint")
+        if mut.method=="GET":
+            out.append(Finding(
+                "csrf-graphql-mutation-via-get",
+                "GraphQL mutation sent via GET",
+                "low" if mut.effective_headers else "medium",
+                page_url, where,
+                f"Script sends mutation {mut.label} via GET to {target}. "
+                "A top-level cross-site navigation can trigger a GET with "
+                "Lax cookies attached and cannot set a custom header, so "
+                "protection depends entirely on the server rejecting GET "
+                "mutations or requiring a header/token. "+_GRAPHQL_LIMIT,
+                "Reject mutations over GET server-side; require POST with "
+                "a custom header or anti-CSRF token."))
+        elif not mut.effective_headers:
+            simple=mut.content_type in SIMPLE_CONTENT_TYPES
+            out.append(Finding(
+                "csrf-graphql-mutation-no-custom-header",
+                "GraphQL mutation with no custom-header signal",
+                "medium" if simple else "low",
+                page_url, where,
+                f"Mutation {mut.label} is sent to {target} with no custom "
+                "header (X-Requested-With / CSRF token header / "
+                "Apollo-Require-Preflight) visible at the call site or in "
+                "GraphQL client setup"
+                +(f", with simple Content-Type {mut.content_type}, which "
+                  "can be sent cross-origin without a CORS preflight"
+                  if simple else "")
+                +". If the server accepts cookie-authenticated mutations "
+                "without a header/token check (and, for application/json, "
+                "also accepts a simple Content-Type), this is CSRF-able. "
+                +_GRAPHQL_LIMIT,
+                "Require a custom header or anti-CSRF token server-side "
+                "for mutations, reject simple Content-Types, and reject "
+                "GET mutations."))
+        else:
+            out.append(Finding(
+                "csrf-graphql-custom-header-mitigation",
+                "GraphQL mutation sends a custom header (mitigating signal)",
+                "info", page_url, where,
+                f"Mutation {mut.label} to {target} sends custom header(s) "
+                +", ".join(mut.effective_headers)+" (call site or GraphQL "
+                "client setup). A simple cross-origin request cannot set "
+                "a custom header without a CORS preflight, so *if* the "
+                "server requires it this is a real CSRF defense; the "
+                "client sending it does not prove the server checks it. "
+                +_GRAPHQL_LIMIT,
+                "Verify server-side that mutations without the header are "
+                "rejected."))
     return out
 
 # --- token rotation across two fetches -------------------------------------
@@ -840,6 +1291,9 @@ def analyze_pages(pages):
         endpoints=discover_json_endpoints(pg.get("html",""), pg["url"],
                                           pg.get("scripts"))
         page_findings+=analyze_json_endpoints(endpoints, pg["url"])
+        mutations=discover_graphql_mutations(pg.get("html",""), pg["url"],
+                                             pg.get("scripts"))
+        page_findings+=analyze_graphql_mutations(mutations, pg["url"])
         findings+=page_findings
         findings+=analyze_meta_tokens(
             [m for m in parsed.metas if m["name"] not in META_PARAM_NAMES], pg["url"])
