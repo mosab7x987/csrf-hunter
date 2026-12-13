@@ -4,7 +4,7 @@
 
 # 🎯 CSRF Hunter
 
-![tests](https://github.com/mosab7x987/csrf-hunter/actions/workflows/tests.yml/badge.svg) ![license](https://img.shields.io/badge/license-MIT-green) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![deps](https://img.shields.io/badge/dependencies-zero-brightgreen)
+![tests](https://github.com/mosab7x987/csrf-hunter/actions/workflows/tests.yml/badge.svg) ![license](https://img.shields.io/badge/license-MIT-green) ![python](https://img.shields.io/badge/python-3.11%2B-blue) ![deps](https://img.shields.io/badge/dependencies-zero-brightgreen)
 
 **Authorized CSRF auditor for bug bounty hunters and pentesters.** CSRF Hunter crawls a site you are authorized to test, discovers every form and state-changing endpoint, checks anti-CSRF defenses, scores the risk, and generates an HTML proof-of-concept draft for each vulnerable form, ready to review and adapt for a report.
 
@@ -12,7 +12,7 @@
 
 ## Features
 
-- 🕷️ **Bounded same-origin crawler** — depth/page limits, optional session cookie for authenticated areas (never forwarded across origins or over an https-to-http downgrade); same-origin external `.js`/`.mjs` scripts are also fetched (bounded, deduplicated) for static JSON-API/GraphQL signal analysis — cross-origin scripts are never fetched
+- 🕷️ **Bounded parallel same-origin crawler** — pages of one depth level are fetched concurrently (`--concurrency N`, 1–32, default 4; 1 = sequential) with results assembled in deterministic discovery order, so a parallel crawl returns the same pages as a sequential one. Origin is scheme+netloc: off-origin links are never followed. Depth/page/script limits (`--max-pages`, `--max-depth`, `--max-scripts`), optional session cookie for authenticated areas (never forwarded across origins or over an https-to-http downgrade); same-origin external `.js`/`.mjs` scripts are also fetched (bounded, deduplicated) for static JSON-API/GraphQL signal analysis — cross-origin scripts are never fetched
 - 🔐 **Authenticated session cookie from the environment** — `--cookie-env` reads the cookie from `CSRF_HUNTER_SESSION_COOKIE` (or `--cookie-env VAR_NAME` for another variable), keeping it out of shell history and the process list. The value is scrubbed from every report and error message, even if the target echoes it back into a page; it is still stripped on cross-origin/downgrade redirects. `--cookie` still works but is visible in history/`ps`, so the env var is preferred (note it remains visible to child processes — use a test account and unset it afterwards)
 - 🔍 **Form & endpoint discovery** — every HTML form, method, action and field
 - 🛡️ **Defense checks**
@@ -31,9 +31,11 @@
   - **SameSite=Lax window note:** when a session cookie relies on `SameSite=Lax` (explicit, or absent and therefore Lax by browser default) and the same page exposes a state-changing GET without a token, an info note explains that Lax still sends the cookie on top-level cross-site GET navigations (and that Chrome sends freshly set Lax cookies on cross-site POSTs for roughly two minutes — the Lax+POST window, browser-dependent), so Lax alone does not protect that GET
 - 💥 **PoC drafts** — auto-submitting HTML proof-of-concept generated per vulnerable form
 - 📊 **Risk score 0–100 with grade A–F**, severity-ranked findings, concrete fix for each
-- 📄 **Terminal + JSON + SARIF 2.1.0 + dark HTML reports**, and a `--fail-on <severity>` CI gate (exit 1 when any finding is at that severity or higher)
+- 📄 **Terminal + JSON + SARIF 2.1.0 + interactive HTML reports**, and a `--fail-on <severity>` CI gate (exit 1 when any finding is at that severity or higher). The JSON report carries a `schema_version` field (`"1.0"`, versioned separately from the tool version) so pipelines can gate on structure changes. The HTML report is a single standalone file — inline CSS/JS only, no external fonts/scripts/images (a CSP meta tag enforces it) — with severity filter buttons, live text search and a visible-count, so it works offline and can be shared as-is; all finding text is escaped and token values/cookies are redacted
 - 🔀 **Report diff (`--diff previous.json`)** — compares current findings against a previous `--json` report and prints **new / fixed / remaining** (identity = finding id + page + action + title, duplicates matched as a multiset; a severity change stays "remaining" with the old severity noted). The diff is embedded in a new `--json` report when both are given. Exit code is 1 when a *new* finding is high/critical, adjustable with `--diff-fail-on <severity>`; `--fail-on` remains an independent gate over all current findings
-- 🪶 **Zero dependencies** — Python 3.10+ standard library only
+- 🧩 **Custom detection rules (`--rules rules.json|rules.toml`)** — operator-defined regex patterns over three signals: `token_name` (form-field/<meta> names; values are never read into a finding), `form` (form action paths) and `sensitive_path` (page/form/link URL paths), each with its own `severity`, optional `title` and required `recommendation` (see `examples/custom-rules.json` / `.toml`). A match becomes a normal finding with id `custom-<rule-id>`, flowing into every report, the score, the diff, SARIF and `--fail-on`. Files are parsed as data only (`json`/`tomllib`, never executed) and strictly validated: unknown keys, bad severities/kinds/ids, uncompilable or over-long patterns and duplicate ids are usage errors before any crawling. Patterns are your own local config — keep them simple, a pathological regex can slow your own scan; don't put secrets in titles/recommendations, they print verbatim
+- ⚙️ **Optional TOML config (`--config csrf-hunter.toml`)** — common options (`max_pages`, `max_depth`, `max_scripts`, `concurrency`, `fail_on`, `diff_fail_on`, `check_token_rotation`, `cookie_env`, `rules`, `diff`, `json`/`html`/`sarif` output paths) in one flat file, strictly validated (unknown keys, wrong types and out-of-range values are rejected); CLI flags always override it. See `examples/csrf-hunter.toml`. **No secrets in the file:** there is no `cookie` key — `cookie_env` holds only the environment variable *name* — and **no authorization in the file:** `--i-am-authorized` must still be passed explicitly on every scan
+- 🪶 **Zero dependencies** — Python 3.11+ standard library only (3.11+ because config/rules TOML parsing uses stdlib `tomllib`)
 
 ## Quick start
 
@@ -60,6 +62,11 @@ unset CSRF_HUNTER_SESSION_COOKIE
 python -m csrfhunter scan https://target.example --i-am-authorized \
   --sarif report.sarif --fail-on high --check-token-rotation
 echo "exit code: $?"   # 1 if any finding is high or critical
+
+# Config file + custom rules + parallel crawl (CLI flags override config)
+python -m csrfhunter scan https://target.example --i-am-authorized \
+  --config examples/csrf-hunter.toml --rules examples/custom-rules.json \
+  --concurrency 8 --html report.html   # standalone, filterable offline
 
 # Diff against the previous run's JSON report (new/fixed/remaining)
 python -m csrfhunter scan https://target.example --i-am-authorized \
@@ -129,7 +136,7 @@ Forms analyzed 5  Findings 15  Score 0/100  Grade F
 
 ## How it works
 
-1. **Crawl** same-origin pages within the page/depth budget.
+1. **Crawl** same-origin pages within the page/depth budget, fetching each depth level concurrently (bounded by `--concurrency`) but reporting in deterministic discovery order.
 2. **Parse** every form: action, method, fields, token presence and quality.
 3. **Analyze** token, method, cookie and Origin/Referer signals with severity scoring.
 4. **Generate** an auto-submitting HTML PoC for each unprotected state-changing form.
@@ -198,6 +205,23 @@ exactly how a careful hunter validates before reporting.
   a static value across two fetches is normal for per-session tokens.
 - Tokens set purely via JavaScript (not rendered in HTML/meta/scripts
   as recognizable call sites) are still not analyzed.
+- **Custom rules are operator patterns, not proof.** A rule match means
+  a name/path matched your regex; it carries the severity you assigned
+  and still needs manual verification. Rules see names and URL paths
+  only — never token values or query strings — so a rule cannot match
+  on a token value, by design. Regexes are length-capped and must
+  compile, but a pathological pattern can still be slow against your
+  own scan (there is no regex timeout in the stdlib).
+- **Parallel crawling is polite only up to your setting.** Concurrency
+  is bounded (1–32, default 4) and same-origin, but a target with rate
+  limits may still throttle or block parallel requests; lower
+  `--concurrency` (1 = sequential) if so. Page order and findings are
+  deterministic, but a site that changes mid-crawl can still give
+  different results between runs.
+- **Config files are not a vault either.** They hold no secrets by
+  design (secret-looking keys are rejected), but output paths and the
+  cookie variable name in them are plain text; treat the file like any
+  other project config.
 
 ## Roadmap
 

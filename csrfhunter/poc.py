@@ -1,14 +1,23 @@
 """Generate a ready-to-submit HTML CSRF proof-of-concept for a form."""
 import html as _h
+from .analyzer import is_token_name, redact_url_tokens
 
 def generate_poc(form, title="CSRF PoC"):
     fields=[]
     for i in form.inputs:
         if not i.get("name") or i["type"] in ("submit","button","image"): continue
-        val=i.get("value") or ("attacker@example.com" if "email" in i["name"].lower()
-              else "Pwned123!" if i["type"]=="password" else "csrf-poc")
+        # Never copy a live token value into a PoC/report: a token-named
+        # field is emitted with a REDACTED placeholder (the draft is for
+        # forms that are missing protection; if a token exists, its
+        # value must not leak through a shared report).
+        if is_token_name(i["name"]):
+            val="REDACTED"
+        else:
+            val=i.get("value") or ("attacker@example.com" if "email" in i["name"].lower()
+                  else "Pwned123!" if i["type"]=="password" else "csrf-poc")
         fields.append(f'    <input type="hidden" name="{_h.escape(i["name"],quote=True)}" value="{_h.escape(val,quote=True)}" />')
     body="\n".join(fields) or '    <!-- no fields -->'
+    action=redact_url_tokens(form.action)
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>{_h.escape(title)}</title></head>
 <body>
@@ -16,8 +25,8 @@ def generate_poc(form, title="CSRF PoC"):
        Authorized testing only: open this page while logged in as the victim
        on a test account you own / are authorized to test. -->
   <h1>{_h.escape(title)}</h1>
-  <p>Target: {_h.escape(form.method)} {_h.escape(form.action)}</p>
-  <form action="{_h.escape(form.action,quote=True)}" method="{_h.escape(form.method)}">
+  <p>Target: {_h.escape(form.method)} {_h.escape(action)}</p>
+  <form action="{_h.escape(action,quote=True)}" method="{_h.escape(form.method)}">
 {body}
     <input type="submit" value="Submit request" />
   </form>

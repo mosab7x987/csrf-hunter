@@ -1,0 +1,26 @@
+# Same custom rules as custom-rules.json, in TOML form.
+# Parsed as data only; nothing in this file is executed.
+
+[[rules]]
+id = "legacy-token-field"
+kind = "token_name"
+pattern = "^legacy_csrf$"
+severity = "medium"
+title = "Legacy CSRF token field name"
+recommendation = "Migrate to the framework-standard token field and confirm the server validates it."
+
+[[rules]]
+id = "admin-form"
+kind = "form"
+pattern = "^/admin/"
+severity = "high"
+title = "Admin form requires manual CSRF review"
+recommendation = "Verify every admin form requires a validated anti-CSRF token."
+
+[[rules]]
+id = "billing-path"
+kind = "sensitive_path"
+pattern = "/billing(/|$)"
+severity = "low"
+title = "Billing path requires manual CSRF review"
+recommendation = "Verify state-changing billing requests require a token or custom header."

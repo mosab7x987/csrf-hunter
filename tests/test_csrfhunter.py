@@ -186,8 +186,8 @@ def _json_ids(script, url="https://x.example/p"):
     eps=discover_json_endpoints(_page(script), url)
     return eps, [x.id for x in analyze_json_endpoints(eps, url)]
 
-def test_version_is_1_4_0():
-    assert __version__=="1.4.0"
+def test_version_is_1_5_0():
+    assert __version__=="1.5.0"
 
 def test_json_fetch_simple_content_type_no_custom_header():
     eps, found=_json_ids(
@@ -344,7 +344,7 @@ def test_sarif_structure_and_redaction():
     assert log["version"]=="2.1.0" and "sarif-2.1.0" in log["$schema"]
     run=log["runs"][0]
     driver=run["tool"]["driver"]
-    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.4.0"
+    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.5.0"
     rule_ids={r["id"] for r in driver["rules"]}
     assert rule_ids=={x.id for x in found}
     assert len(run["results"])==len(found)
@@ -751,3 +751,365 @@ def test_demo_includes_graphql_and_mitigation_signals():
     assert "csrf-graphql-mutation-no-custom-header" in ids
     assert "csrf-graphql-mutations-discovered" in ids
     assert "csrf-json-custom-header-mitigation" in ids
+
+# --- v1.5.0: parallel crawl, custom rules, TOML config, schema, HTML ---
+import json as _json2
+import threading as _threading
+import time as _time
+from csrfhunter import __version__ as _version
+from csrfhunter.config import load_config, validate_config
+from csrfhunter.crawler import crawl as _crawl, validate_concurrency
+from csrfhunter.report import SCHEMA_VERSION, to_html as _to_html
+from csrfhunter.rules import apply_custom_rules, load_rules, validate_rules
+
+def _serve_threading(handler_cls):
+    import http.server
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    _threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+def test_parallel_crawl_bounded_ordered_same_origin_and_cookie_safe():
+    import http.server
+    state = {"inflight": 0, "max_inflight": 0, "cookies": {}, "paths": []}
+    lock = _threading.Lock()
+    other_hits = []
+    class Other(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            other_hits.append((self.path, self.headers.get("Cookie")))
+            body = b"<html><body>other</body></html>"
+            self.send_response(200); self.send_header("Content-Type", "text/html")
+            self.end_headers(); self.wfile.write(body)
+    other, other_base = _serve_threading(Other)
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            with lock:
+                state["inflight"] += 1
+                state["max_inflight"] = max(state["max_inflight"],
+                                            state["inflight"])
+                state["cookies"][self.path] = self.headers.get("Cookie")
+                state["paths"].append(self.path)
+            try:
+                _time.sleep(0.05)
+                if self.path == "/":
+                    links = "".join(f'<a href="/p{i}">p{i}</a>'
+                                    for i in range(8))
+                    links += f'<a href="{other_base}/evil">x</a>'
+                    links += '<a href="/redir">r</a><a href="/p0">dup</a>'
+                    body = f"<html><body>{links}</body></html>".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers(); self.wfile.write(body)
+                elif self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", other_base + "/landed")
+                    self.end_headers()
+                else:
+                    body = (f'<html><body><form action="{self.path}/save" '
+                            'method="POST"><input name="x"></form>'
+                            '</body></html>').encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers(); self.wfile.write(body)
+            finally:
+                with lock:
+                    state["inflight"] -= 1
+    server, base = _serve_threading(Handler)
+    try:
+        cookie = "sessionid=parallel-secret-value"
+        pages = _crawl(base + "/", max_pages=25, max_depth=1,
+                       cookie=cookie, concurrency=3)
+        urls = [p["url"] for p in pages]
+        # deterministic BFS discovery order, duplicates fetched once
+        assert urls[0] == base + "/"
+        assert urls[1:9] == [f"{base}/p{i}" for i in range(8)]
+        assert state["paths"].count("/p0") == 1
+        # bounded: never more than 3 in flight, but actually parallel
+        assert 2 <= state["max_inflight"] <= 3
+        # same-origin pages got the cookie; the cross-origin link was
+        # never fetched and the cross-origin redirect target got no cookie
+        assert state["cookies"]["/p1"] == cookie
+        assert [h[0] for h in other_hits] == ["/landed"]
+        assert other_hits[0][1] is None
+        # sequential crawl returns the same page order
+        seq = _crawl(base + "/", max_pages=25, max_depth=1,
+                     cookie=cookie, concurrency=1)
+        assert [p["url"] for p in seq] == urls
+        # max_pages bound holds under parallelism
+        capped = _crawl(base + "/", max_pages=4, max_depth=1,
+                        concurrency=4)
+        assert len(capped) == 4
+        # cookie never appears in findings/reports built from the crawl
+        fs, found = analyze_pages(pages)
+        assert "parallel-secret-value" not in to_json(fs, found, base)
+        assert "parallel-secret-value" not in _to_html(fs, found, base)
+    finally:
+        server.shutdown(); other.shutdown()
+
+def test_concurrency_validation_and_cli():
+    assert validate_concurrency(1) == 1
+    assert validate_concurrency(32) == 32
+    for bad in (0, 33, -1, "4", 2.5, True, None):
+        try:
+            validate_concurrency(bad); assert False, bad
+        except ValueError:
+            pass
+    assert main(["scan", "http://127.0.0.1:9/", "--i-am-authorized",
+                 "--concurrency", "0"]) == 2
+    assert main(["scan", "http://127.0.0.1:9/", "--i-am-authorized",
+                 "--max-pages", "0"]) == 2
+
+_RULES = [
+    {"id": "legacy-token", "kind": "token_name", "pattern": "^legacy_csrf$",
+     "severity": "medium", "title": "Legacy token field",
+     "recommendation": "Migrate to the standard token."},
+    {"id": "admin-form", "kind": "form", "pattern": "^/admin/",
+     "severity": "high", "recommendation": "Review admin forms."},
+    {"id": "billing-path", "kind": "sensitive_path",
+     "pattern": "/billing(/|$)", "severity": "critical",
+     "recommendation": "Review billing paths."},
+]
+_RULE_PAGES = [{"url": "https://x.example/billing", "set_cookie": [],
+                "html": '<form action="/admin/users?csrf_token=' + STRONG +
+                        '" method="POST">'
+                        f'<input type="hidden" name="legacy_csrf" value="{STRONG}">'
+                        '<input name="name"></form>'
+                        '<a href="/billing/invoices">invoices</a>'}]
+
+def test_custom_rules_all_kinds_and_redaction():
+    rules = validate_rules(_RULES)
+    found = apply_custom_rules(_RULE_PAGES, rules)
+    by_id = {f.id: f for f in found}
+    assert set(by_id) == {"custom-legacy-token", "custom-admin-form",
+                          "custom-billing-path"}
+    assert by_id["custom-billing-path"].severity == "critical"
+    assert by_id["custom-legacy-token"].title == "Legacy token field"
+    # token values never leak through custom findings or any report
+    fs, all_found = analyze_pages(_RULE_PAGES, custom_rules=rules)
+    assert "custom-admin-form" in [f.id for f in all_found]
+    for text in (to_json(fs, all_found, "https://x.example/"),
+                 _to_html(fs, all_found, "https://x.example/")):
+        assert STRONG not in text
+    from csrfhunter.report import to_sarif as _sarif, should_fail as _sf
+    log = _json2.loads(_sarif(fs, all_found, "https://x.example/"))
+    assert "custom-billing-path" in {r["id"] for r in
+                                     log["runs"][0]["tool"]["driver"]["rules"]}
+    assert STRONG not in _sarif(fs, all_found, "https://x.example/")
+    assert _sf(all_found, "critical")  # custom rule feeds --fail-on
+    # no rules -> no custom findings; non-matching rules stay silent
+    assert apply_custom_rules(_RULE_PAGES, []) == []
+    quiet = validate_rules([dict(_RULES[0], pattern="^nope$")])
+    assert apply_custom_rules(_RULE_PAGES, quiet) == []
+
+def test_custom_rules_strict_validation(tmp_path=None):
+    bad_lists = [
+        [dict(_RULES[0], bogus=1)],                       # unknown key
+        [dict(_RULES[0], severity="severe")],             # bad severity
+        [dict(_RULES[0], kind="header")],                 # bad kind
+        [dict(_RULES[0], pattern="([")],                  # bad regex
+        [dict(_RULES[0], pattern="")],                    # empty pattern
+        [dict(_RULES[0], pattern="x" * 513)],             # too long
+        [dict(_RULES[0], id="Bad Id!")],                  # bad id
+        [{k: v for k, v in _RULES[0].items()
+          if k != "recommendation"}],                     # missing key
+        [_RULES[0], _RULES[0]],                           # duplicate id
+        ["__import__('os').system('id')"],                # not a table
+    ]
+    for bad in bad_lists:
+        try:
+            validate_rules(bad); assert False, bad
+        except ValueError:
+            pass
+    tmp = _tmpdir(tmp_path)
+    for name, text in [("r.txt", "{}"), ("r.json", "{nope"),
+                       ("r.toml", "[[rules]\n"),
+                       ("r2.json", '{"rules": [], "extra": 1}'),
+                       ("r3.toml", 'cookie = "x"\n')]:
+        path = tmp / name; path.write_text(text)
+        try:
+            load_rules(str(path)); assert False, name
+        except ValueError:
+            pass
+    assert main(["demo", "--rules", str(tmp / "missing.json")]) == 2
+
+def test_custom_rules_json_and_toml_files_and_cli(tmp_path=None):
+    tmp = _tmpdir(tmp_path)
+    jpath = tmp / "rules.json"
+    jpath.write_text(_json2.dumps({"rules": _RULES}))
+    tpath = tmp / "rules.toml"
+    tpath.write_text("\n".join(
+        '[[rules]]\n' + "\n".join(
+            f'{k} = {_json2.dumps(v)}' for k, v in r.items()) + "\n"
+        for r in _RULES))
+    from_json = load_rules(str(jpath)); from_toml = load_rules(str(tpath))
+    assert [r.id for r in from_json] == [r.id for r in from_toml]
+    assert [r.severity for r in from_json] == [r.severity for r in from_toml]
+    # CLI: a critical custom rule on the demo pages trips --fail-on and
+    # lands in the JSON report
+    demo_rules = tmp / "demo-rules.json"
+    demo_rules.write_text(_json2.dumps({"rules": [
+        {"id": "transfer-watch", "kind": "sensitive_path",
+         "pattern": "^/transfer$", "severity": "critical",
+         "recommendation": "Watch transfers."}]}))
+    out = tmp / "report.json"
+    assert main(["demo", "--rules", str(demo_rules),
+                 "--json", str(out), "--fail-on", "critical"]) == 1
+    report = _json2.loads(out.read_text())
+    assert "custom-transfer-watch" in {f["id"] for f in report["findings"]}
+
+def test_config_strict_validation(tmp_path=None):
+    ok = validate_config({"max_pages": 50, "concurrency": 8,
+                          "fail_on": "high", "check_token_rotation": True,
+                          "cookie_env": "MY_COOKIE_VAR",
+                          "json": "r.json"})
+    assert ok["max_pages"] == 50 and ok["cookie_env"] == "MY_COOKIE_VAR"
+    bad_configs = [
+        {"unknown_key": 1},
+        {"cookie": "sessionid=secret"},          # secret in file
+        {"session_cookie": "x"},
+        {"api_token": "x"},
+        {"i_am_authorized": True},               # auth cannot come from file
+        {"max_pages": "50"}, {"max_pages": 0}, {"max_pages": True},
+        {"concurrency": 99}, {"max_depth": -1},
+        {"fail_on": "severe"}, {"check_token_rotation": "yes"},
+        {"cookie_env": "sessionid=secret value"},  # value, not a name
+        {"json": ""}, {"json": 3},
+    ]
+    for bad in bad_configs:
+        try:
+            validate_config(bad); assert False, bad
+        except ValueError:
+            pass
+    tmp = _tmpdir(tmp_path)
+    for name, text in [("c.json", "{}"), ("c.toml", "max_pages = "),
+                       ("c2.toml", "[section]\nmax_pages = 5\n")]:
+        path = tmp / name; path.write_text(text)
+        try:
+            load_config(str(path)); assert False, name
+        except ValueError:
+            pass
+    assert main(["demo", "--config", str(tmp / "missing.toml")]) == 2
+
+def test_config_applies_and_cli_overrides(tmp_path=None):
+    import http.server
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            body = (b'<html><body><script>'
+                    b"fetch('/api/x',{method:'POST',headers:"
+                    b"{'Content-Type':'application/json'},body:'{}'})"
+                    b'</script></body></html>')
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers(); self.wfile.write(body)
+    server, base = _serve_threading(Handler)
+    tmp = _tmpdir(tmp_path)
+    try:
+        cfg = tmp / "csrf-hunter.toml"
+        cfg.write_text('fail_on = "info"\nmax_pages = 5\nconcurrency = 2\n'
+                       f'json = "{tmp}/from-config.json"\n')
+        # config fail_on=info trips on the info-only page; config json
+        # path is written
+        assert main(["scan", base + "/", "--i-am-authorized",
+                     "--config", str(cfg)]) == 1
+        assert (tmp / "from-config.json").exists()
+        # CLI --fail-on overrides the config value
+        assert main(["scan", base + "/", "--i-am-authorized",
+                     "--config", str(cfg), "--fail-on", "critical"]) == 0
+        # CLI --json overrides the config output path
+        assert main(["scan", base + "/", "--i-am-authorized",
+                     "--config", str(cfg), "--fail-on", "critical",
+                     "--json", str(tmp / "from-cli.json")]) == 0
+        assert (tmp / "from-cli.json").exists()
+        # authorization still cannot come from the config file
+        assert main(["scan", base + "/", "--config", str(cfg)]) == 2
+    finally:
+        server.shutdown()
+
+def test_config_cookie_env_name_only(tmp_path=None):
+    import http.server
+    seen = {}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            seen["cookie"] = self.headers.get("Cookie")
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers(); self.wfile.write(body)
+    server, base = _serve_threading(Handler)
+    tmp = _tmpdir(tmp_path)
+    secret = "sessionid=config-env-secret"
+    os.environ["CSRF_HUNTER_TEST_COOKIE"] = secret
+    try:
+        cfg = tmp / "c.toml"
+        cfg.write_text('cookie_env = "CSRF_HUNTER_TEST_COOKIE"\n'
+                       f'json = "{tmp}/r.json"\n')
+        assert main(["scan", base + "/", "--i-am-authorized",
+                     "--config", str(cfg)]) == 0
+        assert seen["cookie"] == secret
+        assert "config-env-secret" not in (tmp / "r.json").read_text()
+    finally:
+        del os.environ["CSRF_HUNTER_TEST_COOKIE"]
+        server.shutdown()
+
+def test_json_schema_version():
+    fs, found = analyze_pages(DEMO_PAGES)
+    report = _json2.loads(to_json(fs, found, "demo"))
+    assert report["schema_version"] == SCHEMA_VERSION == "1.0"
+    assert report["version"] == "1.5.0"
+    assert report["tool"] == "CSRF Hunter" and report["findings"]
+    # a token in the target URL is redacted
+    report = _json2.loads(to_json([], [], f"https://x.example/?csrf_token={STRONG}"))
+    assert STRONG not in report["target"] and "REDACTED" in report["target"]
+
+def test_html_report_interactive_standalone_escaped_redacted():
+    from csrfhunter.analyzer import Finding
+    evil = Finding("x-<script>", '<script>alert(1)</script> "quoted"',
+                   "high", f"https://x.example/p?csrf_token={STRONG}",
+                   f"https://x.example/a?csrf_token={STRONG}",
+                   "detail <img src=x onerror=alert(2)>",
+                   "fix & <b>bold</b>",
+                   poc=generate_poc(forms(
+                       f'<form action="/a?csrf_token={STRONG}" method="GET">'
+                       f'<input type="hidden" name="csrf_token" '
+                       f'value="{STRONG}"></form>')[0]))
+    fs, found = analyze_pages(DEMO_PAGES)
+    page = _to_html(fs, found + [evil], "https://x.example/")
+    # interactive controls
+    assert 'data-filter="all"' in page and 'data-filter="critical"' in page
+    assert 'id="search"' in page and 'id="visible-count"' in page
+    assert 'data-severity="high"' in page and "data-search=" in page
+    assert "addEventListener" in page
+    # standalone: no external resources of any kind
+    for marker in ("<link", "<script src", "<img", "@import", "url(",
+                   "src=\"http", "href=\"http", "<iframe"):
+        assert marker not in page, marker
+    assert "Content-Security-Policy" in page
+    # full escaping of finding-controlled text
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "<img src=x" not in page and "onerror=alert(2)&gt;" in page
+    # token values redacted everywhere, including the PoC draft
+    assert STRONG not in page
+    assert "REDACTED" in page
+    # empty report still renders controls and the no-findings note
+    empty = _to_html([], [], "demo")
+    assert "No CSRF issues found." in empty and 'id="search"' in empty
+
+def test_poc_redacts_token_value_and_action_url():
+    html = (f'<form action="/x?csrf_token={STRONG}" method="GET">'
+            f'<input type="hidden" name="csrf_token" value="{STRONG}">'
+            '<input name="q"></form>')
+    poc = generate_poc(forms(html)[0])
+    assert STRONG not in poc and "REDACTED" in poc
+    assert "document.forms[0].submit()" in poc
+
+def test_examples_are_valid():
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cfg = load_config(str(root / "examples" / "csrf-hunter.toml"))
+    assert cfg["concurrency"] == 8 and "cookie" not in cfg
+    j = load_rules(str(root / "examples" / "custom-rules.json"))
+    t = load_rules(str(root / "examples" / "custom-rules.toml"))
+    assert [r.id for r in j] == [r.id for r in t] and len(j) == 3

@@ -29,8 +29,15 @@ def terminal(forms, findings, target):
     if not findings: lines.append("No CSRF issues found. Nice work.")
     return "\n".join(lines)
 
+# Version of the JSON report structure itself (not the tool version).
+# Bump the major part on breaking field changes, the minor part on
+# additive ones, so consumers can gate on it.
+SCHEMA_VERSION="1.0"
+
 def to_json(forms, findings, target, diff=None):
-    report={"tool":"CSRF Hunter","target":target,
+    report={"tool":"CSRF Hunter","version":__version__,
+            "schema_version":SCHEMA_VERSION,
+            "target":redact_url_tokens(target),
             "summary":summary(forms,findings),
             "findings":[f.to_dict() for f in findings]}
     if diff is not None:
@@ -211,21 +218,110 @@ def to_sarif(forms, findings, target):
     return json.dumps(log, indent=2)
 
 def to_html(forms, findings, target):
-    sm=summary(forms,findings)
-    colors={"critical":"#f87171","high":"#fb923c","medium":"#facc15","low":"#38bdf8","info":"#94a3b8"}
-    rows=""
+    """Standalone interactive HTML report.
+
+    One self-contained file: inline CSS/JS only, no external fonts,
+    scripts, images or links are loaded (a CSP meta tag enforces it),
+    so it works offline and can be shared as-is. Severity filter
+    buttons and a text search filter the finding cards client-side;
+    the script only toggles card visibility and never injects finding
+    text into the DOM. Every finding field is HTML-escaped, URLs are
+    token-redacted, and PoC drafts already carry REDACTED token
+    placeholders (see poc.generate_poc). The session cookie is
+    additionally scrubbed by the CLI before writing.
+    """
+    sm = summary(forms, findings)
+    colors = {"critical": "#f87171", "high": "#fb923c", "medium": "#facc15",
+              "low": "#38bdf8", "info": "#94a3b8"}
+    counts = Counter(f.severity for f in findings)
+    buttons = ['<button type="button" class="filter active" '
+               'data-filter="all" aria-pressed="true">'
+               f'All ({len(findings)})</button>']
+    for sev in ("critical", "high", "medium", "low", "info"):
+        if counts.get(sev):
+            buttons.append(
+                f'<button type="button" class="filter" data-filter="{sev}" '
+                f'aria-pressed="false">{sev.capitalize()} '
+                f'({counts[sev]})</button>')
+    rows = ""
     for f in findings:
-        poc=f"<details><summary>HTML PoC</summary><pre>{_h.escape(f.poc)}</pre></details>" if f.poc else ""
-        rows+=f"""<div class="card"><span class="sev" style="background:{colors.get(f.severity,'#888')}">{f.severity.upper()}</span>
-        <h3>{_h.escape(f.title)}</h3><p class="mono">{_h.escape(f.action or f.page_url)}</p>
-        <p>{_h.escape(f.detail)}</p><p><b>Fix:</b> {_h.escape(f.recommendation)}</p>{poc}</div>"""
-    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>CSRF Hunter Report</title>
-<style>body{{background:#0f172a;color:#e2e8f0;font-family:system-ui,Arial;margin:40px auto;max-width:900px;padding:0 20px}}
+        sev = f.severity if f.severity in colors else "info"
+        action = redact_url_tokens(f.action or f.page_url)
+        page = redact_url_tokens(f.page_url)
+        poc = (f"<details><summary>HTML PoC draft</summary>"
+               f"<pre>{_h.escape(f.poc)}</pre></details>") if f.poc else ""
+        search_text = " ".join([f.id, f.title, sev, action, page,
+                                f.detail, f.recommendation]).lower()
+        rows += f"""<article class="card" data-severity="{sev}" data-search="{_h.escape(search_text, quote=True)}">
+        <span class="sev" style="background:{colors[sev]}">{sev.upper()}</span>
+        <span class="fid mono">{_h.escape(f.id)}</span>
+        <h3>{_h.escape(f.title)}</h3><p class="mono">{_h.escape(action)}</p>
+        <p class="mono dim">Page: {_h.escape(page)}</p>
+        <p>{_h.escape(f.detail)}</p><p><b>Fix:</b> {_h.escape(f.recommendation)}</p>{poc}</article>"""
+    empty = '<p id="no-findings">No CSRF issues found.</p>' if not findings else ""
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>CSRF Hunter Report</title>
+<style>
+body{{background:#0f172a;color:#e2e8f0;font-family:system-ui,Arial,sans-serif;margin:40px auto;max-width:900px;padding:0 20px}}
 .card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px;margin:14px 0}}
 .sev{{color:#0f172a;font-weight:800;padding:2px 10px;border-radius:999px;font-size:12px}}
-.mono{{font-family:monospace;color:#5eead4;word-break:break-all}}pre{{overflow:auto;background:#020617;padding:12px;border-radius:8px}}
-.score{{font-size:56px;font-weight:800;color:#5eead4}}</style></head><body>
-<h1>🎯 CSRF Hunter Report</h1><p class="mono">{_h.escape(target)}</p>
-<p class="score">{sm['score']}/100 <small>Grade {sm['grade']}</small></p>
-<p>{sm['forms']} forms analyzed · {sm['findings']} findings</p>{rows or '<p>No issues found.</p>'}
-<footer><p>Generated by CSRF Hunter — authorized testing only.</p></footer></body></html>"""
+.fid{{margin-left:8px;font-size:12px}}
+.mono{{font-family:ui-monospace,monospace;color:#5eead4;word-break:break-all}}
+.dim{{color:#94a3b8;font-size:13px}}
+pre{{overflow:auto;background:#020617;padding:12px;border-radius:8px}}
+.score{{font-size:56px;font-weight:800;color:#5eead4;margin:8px 0}}
+.controls{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:18px 0 6px}}
+.filter{{background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:999px;padding:6px 14px;cursor:pointer;font-size:14px}}
+.filter.active{{background:#5eead4;color:#0f172a;border-color:#5eead4;font-weight:700}}
+#search{{flex:1;min-width:180px;background:#020617;color:#e2e8f0;border:1px solid #475569;border-radius:8px;padding:8px 12px;font-size:14px}}
+#visible-count{{color:#94a3b8;font-size:13px}}
+</style></head><body>
+<h1>CSRF Hunter Report</h1><p class="mono">{_h.escape(redact_url_tokens(target))}</p>
+<p class="score">{sm['score']}/100 <small>Grade {_h.escape(str(sm['grade']))}</small></p>
+<p>{sm['forms']} forms analyzed &middot; {sm['findings']} findings &middot; CSRF Hunter {_h.escape(__version__)}</p>
+<div class="controls" role="group" aria-label="Filter findings by severity">
+{''.join(buttons)}
+<input id="search" type="search" placeholder="Search findings (title, URL, id, text)..." aria-label="Search findings">
+</div>
+<p id="visible-count" aria-live="polite"></p>
+<main id="findings">{rows}{empty}
+<p id="no-matches" hidden>No findings match the current filter/search.</p></main>
+<footer><p>Generated by CSRF Hunter &mdash; authorized testing only. Token values and session cookies are redacted from this report.</p></footer>
+<script>
+(function () {{
+  var active = "all";
+  var cards = Array.prototype.slice.call(document.querySelectorAll(".card"));
+  var buttons = Array.prototype.slice.call(document.querySelectorAll(".filter"));
+  var search = document.getElementById("search");
+  var count = document.getElementById("visible-count");
+  var noMatches = document.getElementById("no-matches");
+  function apply() {{
+    var q = (search.value || "").trim().toLowerCase();
+    var visible = 0;
+    cards.forEach(function (card) {{
+      var ok = (active === "all" || card.getAttribute("data-severity") === active)
+        && (!q || card.getAttribute("data-search").indexOf(q) !== -1);
+      card.style.display = ok ? "" : "none";
+      if (ok) visible += 1;
+    }});
+    count.textContent = "Showing " + visible + " of " + cards.length + " findings";
+    noMatches.hidden = visible !== 0 || cards.length === 0;
+  }}
+  buttons.forEach(function (btn) {{
+    btn.addEventListener("click", function () {{
+      active = btn.getAttribute("data-filter");
+      buttons.forEach(function (b) {{
+        var on = b === btn;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      }});
+      apply();
+    }});
+  }});
+  search.addEventListener("input", apply);
+  apply();
+}})();
+</script></body></html>"""

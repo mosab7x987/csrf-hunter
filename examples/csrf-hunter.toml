@@ -1,0 +1,17 @@
+# CSRF Hunter config example -- copy, adjust, pass with --config.
+# Command-line flags always override these values.
+# No secrets in this file: cookie_env holds only the NAME of an
+# environment variable, and --i-am-authorized must still be passed
+# explicitly on every scan (it cannot come from a file).
+
+max_pages = 50
+max_depth = 3
+max_scripts = 20
+concurrency = 8
+fail_on = "high"
+check_token_rotation = false
+cookie_env = "CSRF_HUNTER_SESSION_COOKIE"
+# rules = "custom-rules.json"
+# json = "report.json"
+# html = "report.html"
+# sarif = "report.sarif"

@@ -1,6 +1,8 @@
 """Command line interface."""
 import argparse, os, sys
 from .analyzer import SEVERITIES, analyze_pages, check_token_rotation, sort_findings
+from .config import load_config, validate_config
+from .rules import load_rules
 from .report import (diff_reports, diff_should_fail, format_diff,
                      load_previous_findings, should_fail, terminal, to_html,
                      to_json, to_sarif)
@@ -99,14 +101,30 @@ DEMO_ROTATION_PAGES=[
 ]
 
 def _add_report_args(parser):
+    # Defaults are None so a --config value can fill in; an explicit
+    # CLI flag always overrides the config file (see _resolve).
+    parser.add_argument("--config",metavar="CONFIG_TOML",
+                        help="TOML config file with common options "
+                             "(see examples/csrf-hunter.toml); CLI flags "
+                             "override it; secrets and authorization "
+                             "cannot come from the file")
+    parser.add_argument("--rules",metavar="RULES_JSON_OR_TOML",
+                        help="custom detection rules file (.json or "
+                             ".toml): token_name/form/sensitive_path "
+                             "patterns with severity and recommendation; "
+                             "parsed as data only, never executed")
     parser.add_argument("--json",dest="json_out")
-    parser.add_argument("--html",dest="html_out")
+    parser.add_argument("--html",dest="html_out",
+                        help="write a standalone interactive HTML report "
+                             "(severity filter + search, no external "
+                             "resources)")
     parser.add_argument("--sarif",dest="sarif_out",
                         help="write a SARIF 2.1.0 report (for CI/code scanning)")
     parser.add_argument("--fail-on",choices=SEVERITIES,metavar="SEVERITY",
                         help="exit 1 if any finding is at this severity or "
                              "higher (critical|high|medium|low|info), for CI")
     parser.add_argument("--check-token-rotation",action="store_true",
+                        default=None,
                         help="fetch the target page twice in a row (GET only) "
                              "and report whether its CSRF token rotated, "
                              "stayed static, or was absent")
@@ -117,9 +135,14 @@ def _add_report_args(parser):
                              "if a new finding is high/critical (see "
                              "--diff-fail-on)")
     parser.add_argument("--diff-fail-on",choices=SEVERITIES,metavar="SEVERITY",
-                        default="high",
                         help="with --diff, exit 1 if any *new* finding is "
                              "at this severity or higher (default: high)")
+
+def _resolve(cli_value, config, key, default=None):
+    """CLI flag wins, then config file, then built-in default."""
+    if cli_value is not None:
+        return cli_value
+    return config.get(key, default)
 
 def main(argv=None):
     p=argparse.ArgumentParser(prog="csrfhunter",description="Authorized CSRF auditor")
@@ -128,7 +151,16 @@ def main(argv=None):
     _add_report_args(d)
     s=sub.add_parser("scan",help="crawl and audit a site you are authorized to test")
     s.add_argument("url"); s.add_argument("--i-am-authorized",action="store_true")
-    s.add_argument("--max-pages",type=int,default=25); s.add_argument("--max-depth",type=int,default=2)
+    s.add_argument("--max-pages",type=int)
+    s.add_argument("--max-depth",type=int)
+    s.add_argument("--max-scripts",type=int,
+                   help="max same-origin external scripts to fetch "
+                        "(default: 20)")
+    s.add_argument("--concurrency",type=int,metavar="N",
+                   help="max requests in flight while crawling, 1-32 "
+                        "(default: 4; 1 = sequential). Same-origin "
+                        "only; the session cookie is still stripped "
+                        "on cross-origin/downgrade redirects")
     s.add_argument("--cookie",help="session cookie for authenticated crawling "
                                    "(visible in shell history/process list; "
                                    "prefer --cookie-env)")
@@ -146,21 +178,54 @@ def main(argv=None):
                   "target or have explicit permission to test it.",file=sys.stderr); return 2
         if not a.url.startswith(("http://","https://")):
             print(f"Error: URL must start with http:// or https://: {a.url}",file=sys.stderr); return 2
+    # Config and rules are loaded and strictly validated before any
+    # network access; a bad file is a usage error (2), never a scan.
+    config={}
+    if a.config:
         try:
-            cookie=resolve_session_cookie(a.cookie, a.cookie_env)
+            config=load_config(a.config)
+        except ValueError as e:
+            print(f"Error: {e}",file=sys.stderr); return 2
+    # Validate CLI numeric options with the same ranges as the config.
+    cli_numbers={k:getattr(a,k) for k in
+                 ("max_pages","max_depth","max_scripts","concurrency")
+                 if a.cmd=="scan" and getattr(a,k) is not None}
+    try:
+        validate_config(cli_numbers, where="command line")
+    except ValueError as e:
+        print(f"Error: {e}",file=sys.stderr); return 2
+    rules=[]
+    rules_path=_resolve(a.rules, config, "rules")
+    if rules_path:
+        try:
+            rules=load_rules(rules_path)
+        except ValueError as e:
+            print(f"Error: {e}",file=sys.stderr); return 2
+    fail_on=_resolve(a.fail_on, config, "fail_on")
+    diff_fail_on=_resolve(a.diff_fail_on, config, "diff_fail_on", "high")
+    check_rotation=bool(_resolve(a.check_token_rotation, config,
+                                 "check_token_rotation", False))
+    json_out=_resolve(a.json_out, config, "json")
+    html_out=_resolve(a.html_out, config, "html")
+    sarif_out=_resolve(a.sarif_out, config, "sarif")
+    diff_path=_resolve(a.diff_path, config, "diff")
+    if a.cmd=="scan":
+        cookie_env=_resolve(a.cookie_env, config, "cookie_env")
+        try:
+            cookie=resolve_session_cookie(a.cookie, cookie_env)
         except ValueError as e:
             print(f"Error: {e}",file=sys.stderr); return 2
     previous=None
-    if a.diff_path:
+    if diff_path:
         # Load before crawling so a bad path fails fast, with no network.
         try:
-            previous=load_previous_findings(a.diff_path)
+            previous=load_previous_findings(diff_path)
         except ValueError as e:
             print(f"Error: {scrub_secrets(str(e), cookie)}",file=sys.stderr)
             return 2
     if a.cmd=="demo":
-        forms,findings=analyze_pages(DEMO_PAGES); target="demo (built-in sample pages)"
-        if a.check_token_rotation:
+        forms,findings=analyze_pages(DEMO_PAGES, custom_rules=rules); target="demo (built-in sample pages)"
+        if check_rotation:
             _,rotation=check_token_rotation(
                 DEMO_ROTATION_PAGES[0], DEMO_ROTATION_PAGES[1],
                 "https://demo.example/settings")
@@ -168,12 +233,17 @@ def main(argv=None):
     else:
         from .crawler import crawl, fetch
         try:
-            pages=crawl(a.url,max_pages=a.max_pages,max_depth=a.max_depth,cookie=cookie)
+            pages=crawl(a.url,
+                        max_pages=_resolve(a.max_pages,config,"max_pages",25),
+                        max_depth=_resolve(a.max_depth,config,"max_depth",2),
+                        max_scripts=_resolve(a.max_scripts,config,"max_scripts",20),
+                        concurrency=_resolve(a.concurrency,config,"concurrency",4),
+                        cookie=cookie)
         except Exception as e:
             print(f"Error: crawl failed: {scrub_secrets(str(e), cookie)}",
                   file=sys.stderr); return 1
-        forms,findings=analyze_pages(pages); target=a.url
-        if a.check_token_rotation:
+        forms,findings=analyze_pages(pages, custom_rules=rules); target=a.url
+        if check_rotation:
             # Two consecutive GET fetches of the same page; no state-changing
             # request is ever sent. Token values are never reported.
             try:
@@ -193,28 +263,28 @@ def main(argv=None):
     if diff is not None:
         print("\n"+scrub_secrets(format_diff(diff), cookie))
     try:
-        if a.json_out:
-            with open(a.json_out,"w") as fh:
+        if json_out:
+            with open(json_out,"w") as fh:
                 fh.write(scrub_secrets(
                     to_json(forms,findings,target,diff=diff), cookie))
-            print(f"\nJSON report: {a.json_out}")
-        if a.html_out:
-            with open(a.html_out,"w") as fh:
+            print(f"\nJSON report: {json_out}")
+        if html_out:
+            with open(html_out,"w") as fh:
                 fh.write(scrub_secrets(to_html(forms,findings,target), cookie))
-            print(f"HTML report: {a.html_out}")
-        if a.sarif_out:
-            with open(a.sarif_out,"w") as fh:
+            print(f"HTML report: {html_out}")
+        if sarif_out:
+            with open(sarif_out,"w") as fh:
                 fh.write(scrub_secrets(to_sarif(forms,findings,target), cookie))
-            print(f"SARIF report: {a.sarif_out}")
+            print(f"SARIF report: {sarif_out}")
     except OSError as e:
         print(f"Error: could not write report: "
               f"{scrub_secrets(str(e), cookie)}",file=sys.stderr); return 1
-    if should_fail(findings,a.fail_on):
-        print(f"\nFailing: findings at or above '{a.fail_on}' severity "
+    if should_fail(findings,fail_on):
+        print(f"\nFailing: findings at or above '{fail_on}' severity "
               f"(--fail-on).",file=sys.stderr)
         return 1
-    if diff is not None and diff_should_fail(diff, a.diff_fail_on):
-        print(f"\nFailing: new findings at or above '{a.diff_fail_on}' "
+    if diff is not None and diff_should_fail(diff, diff_fail_on):
+        print(f"\nFailing: new findings at or above '{diff_fail_on}' "
               f"severity vs previous report (--diff).",file=sys.stderr)
         return 1
     return 0

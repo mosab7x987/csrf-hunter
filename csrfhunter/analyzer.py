@@ -1272,9 +1272,13 @@ def analyze_samesite_lax_context(set_cookie_headers, page_url="",
             "with side effects."))
     return out
 
-def analyze_pages(pages):
+def analyze_pages(pages, custom_rules=None):
     """pages: list of {url, html, set_cookie:[...], scripts?:[...]}
-    -> (forms, findings)"""
+    -> (forms, findings)
+
+    ``custom_rules`` is an optional list of validated operator rules
+    (csrfhunter.rules.Rule); their findings are merged and sorted with
+    the built-in ones."""
     from .poc import generate_poc
     forms=[]; findings=[]
     for pg in pages:
@@ -1315,4 +1319,7 @@ def analyze_pages(pages):
         findings+=analyze_samesite_lax_context(
             pg.get("set_cookie",[]), pg["url"],
             get_state_change=get_state_change)
+    if custom_rules:
+        from .rules import apply_custom_rules
+        findings+=apply_custom_rules(pages, custom_rules)
     return forms, sort_findings(findings)
