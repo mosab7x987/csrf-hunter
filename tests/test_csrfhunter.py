@@ -45,3 +45,22 @@ def test_demo_findings_and_score():
 
 def test_scan_refuses_without_authorization(capsys=None):
     assert main(["scan","https://example.com"])==2
+
+def _redirect_cookie(from_url, to_url):
+    import urllib.request
+    from csrfhunter.crawler import CookieSafeRedirectHandler
+    req = urllib.request.Request(from_url, headers={"Cookie": "sessionid=secret"})
+    handler = CookieSafeRedirectHandler()
+    new = handler.redirect_request(req, None, 302, "Found", {}, to_url)
+    headers = {k.lower(): v for k, v in new.headers.items()}
+    headers.update({k.lower(): v for k, v in new.unredirected_hdrs.items()})
+    return headers.get("cookie")
+
+def test_cookie_stripped_on_cross_origin_redirect():
+    assert _redirect_cookie("https://a.example/x", "https://b.example/y") is None
+
+def test_cookie_stripped_on_https_downgrade():
+    assert _redirect_cookie("https://a.example/x", "http://a.example/y") is None
+
+def test_cookie_kept_on_same_origin_redirect():
+    assert _redirect_cookie("https://a.example/x", "https://a.example/y") == "sessionid=secret"

@@ -39,10 +39,22 @@ def main(argv=None):
         if not a.i_am_authorized:
             print("Refusing to scan: pass --i-am-authorized to confirm you own this "
                   "target or have explicit permission to test it.",file=sys.stderr); return 2
+        if not a.url.startswith(("http://","https://")):
+            print(f"Error: URL must start with http:// or https://: {a.url}",file=sys.stderr); return 2
         from .crawler import crawl
-        pages=crawl(a.url,max_pages=a.max_pages,max_depth=a.max_depth,cookie=a.cookie)
+        try:
+            pages=crawl(a.url,max_pages=a.max_pages,max_depth=a.max_depth,cookie=a.cookie)
+        except Exception as e:
+            print(f"Error: crawl failed: {e}",file=sys.stderr); return 1
         forms,findings=analyze_pages(pages); target=a.url
     print(terminal(forms,findings,target))
-    if a.json_out: open(a.json_out,"w").write(to_json(forms,findings,target)); print(f"\nJSON report: {a.json_out}")
-    if a.html_out: open(a.html_out,"w").write(to_html(forms,findings,target)); print(f"HTML report: {a.html_out}")
+    try:
+        if a.json_out:
+            with open(a.json_out,"w") as fh: fh.write(to_json(forms,findings,target))
+            print(f"\nJSON report: {a.json_out}")
+        if a.html_out:
+            with open(a.html_out,"w") as fh: fh.write(to_html(forms,findings,target))
+            print(f"HTML report: {a.html_out}")
+    except OSError as e:
+        print(f"Error: could not write report: {e}",file=sys.stderr); return 1
     return 0

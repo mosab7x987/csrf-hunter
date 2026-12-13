@@ -6,13 +6,13 @@
 
 ![tests](https://github.com/mosab7x987/csrf-hunter/actions/workflows/tests.yml/badge.svg) ![license](https://img.shields.io/badge/license-MIT-green) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![deps](https://img.shields.io/badge/dependencies-zero-brightgreen)
 
-**Authorized CSRF auditor for bug bounty hunters and pentesters.** CSRF Hunter crawls a site you are authorized to test, discovers every form and state-changing endpoint, checks anti-CSRF defenses, scores the risk, and generates a ready-to-submit HTML proof-of-concept for each vulnerable form — the exact artifact a HackerOne triager wants to see.
+**Authorized CSRF auditor for bug bounty hunters and pentesters.** CSRF Hunter crawls a site you are authorized to test, discovers every form and state-changing endpoint, checks anti-CSRF defenses, scores the risk, and generates an HTML proof-of-concept draft for each vulnerable form, ready to review and adapt for a report.
 
 > ⚠️ **Authorized use only.** Only scan systems you own or have explicit permission to test (e.g. an in-scope bug bounty program). The CLI refuses to scan without `--i-am-authorized`.
 
 ## Features
 
-- 🕷️ **Bounded same-origin crawler** — depth/page limits, optional session cookie for authenticated areas
+- 🕷️ **Bounded same-origin crawler** — depth/page limits, optional session cookie for authenticated areas (never forwarded across origins or over an https-to-http downgrade)
 - 🔍 **Form & endpoint discovery** — every HTML form, method, action and field
 - 🛡️ **Defense checks**
   - Missing anti-CSRF token on POST forms (critical on email/password/transfer/delete)
@@ -21,7 +21,7 @@
   - Password forms without tokens (login / change-password CSRF)
   - Session cookies without `SameSite`, `SameSite=None` without `Secure`, missing `HttpOnly`
   - Origin/Referer-only protection flagged for manual verification
-- 💥 **HackerOne-ready PoCs** — auto-submitting HTML proof-of-concept generated per vulnerable form
+- 💥 **PoC drafts** — auto-submitting HTML proof-of-concept generated per vulnerable form
 - 📊 **Risk score 0–100 with grade A–F**, severity-ranked findings, concrete fix for each
 - 📄 **Terminal + JSON + dark HTML reports**
 - 🪶 **Zero dependencies** — Python 3.10+ standard library only
