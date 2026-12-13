@@ -24,7 +24,7 @@ class CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 def fetch(url, timeout=10, cookie=None):
-    headers={"User-Agent":"CSRF-Hunter/1.1 (authorized security audit)"}
+    headers={"User-Agent":"CSRF-Hunter/1.2 (authorized security audit)"}
     if cookie: headers["Cookie"]=cookie
     req=urllib.request.Request(url, headers=headers)
     opener=urllib.request.build_opener(CookieSafeRedirectHandler())

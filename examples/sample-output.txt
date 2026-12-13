@@ -8,10 +8,10 @@ Forms analyzed 5  Findings 7  Score 18/100  Grade F
            POST form to https://demo.example/transfer has no anti-CSRF token field (amount, to_account).
            Fix: Add a per-session, unpredictable anti-CSRF token and validate it server-side on every state-changing request.
 [HIGH    ] State-changing action via GET — https://demo.example/account/delete
-           Form submits sensitive fields via GET to https://demo.example/account/delete; a simple <img> tag can trigger it cross-site.
+           GET form to https://demo.example/account/delete: its action suggests a 'delete' operation; a simple <img> tag can trigger it cross-site.
            Fix: Use POST for state changes and require an anti-CSRF token.
 [MEDIUM  ] Cookie without SameSite — https://demo.example/account
-           Cookie 'sessionid' is set without a SameSite attribute; browsers default to Lax, which still allows top-level GET CSRF.
+           Session cookie 'sessionid' is set without a SameSite attribute; browsers default to Lax, which still allows top-level GET CSRF.
            Fix: Set SameSite=Lax or Strict on session cookies (plus Secure and HttpOnly).
 [LOW     ] Origin/Referer validation unverified — https://demo.example/account/email
            No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
