@@ -1,5 +1,5 @@
 Target demo (built-in sample pages)
-Forms analyzed 5  Findings 7  Score 18/100  Grade F
+Forms analyzed 5  Findings 11  Score 0/100  Grade F
 
 [CRITICAL] Missing anti-CSRF token — https://demo.example/account/email
            POST form to https://demo.example/account/email has no anti-CSRF token field (email).
@@ -10,6 +10,9 @@ Forms analyzed 5  Findings 7  Score 18/100  Grade F
 [HIGH    ] State-changing action via GET — https://demo.example/account/delete
            GET form to https://demo.example/account/delete: its action suggests a 'delete' operation; a simple <img> tag can trigger it cross-site.
            Fix: Use POST for state changes and require an anti-CSRF token.
+[HIGH    ] Mutating JSON call with simple Content-Type and no custom header — https://demo.example/api/account/email
+           POST https://demo.example/api/account/email is called with Content-Type text/plain and no custom header (X-Requested-With / token header) at the call site. Simple content types can be sent cross-origin without a CORS preflight, so if the server also accepts them without a token/header check this is CSRF-able. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Require a custom header or anti-CSRF token server-side, and reject simple Content-Types on JSON endpoints.
 [MEDIUM  ] Cookie without SameSite — https://demo.example/account
            Session cookie 'sessionid' is set without a SameSite attribute; browsers default to Lax, which still allows top-level GET CSRF.
            Fix: Set SameSite=Lax or Strict on session cookies (plus Secure and HttpOnly).
@@ -22,3 +25,12 @@ Forms analyzed 5  Findings 7  Score 18/100  Grade F
 [LOW     ] Session cookie without HttpOnly — https://demo.example/account
            Cookie 'sessionid' lacks HttpOnly.
            Fix: Add HttpOnly to session cookies.
+[INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/account
+           Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
+[INFO    ] SameSite=Lax does not cover top-level GET state changes — https://demo.example/account
+           Session cookie 'sessionid' uses no SameSite attribute (browsers default to Lax), and this page exposes a state-changing GET without a token. Lax still sends the cookie on top-level cross-site GET navigations, so Lax alone does not protect that GET; Chrome also sends freshly set Lax cookies on cross-site POSTs for about two minutes (Lax+POST window, browser-dependent). This is a context note, not a separate vulnerability.
+           Fix: Require an anti-CSRF token (or SameSite=Strict) for state-changing requests; do not rely on Lax alone for GETs with side effects.
+[INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/settings
+           Candidate endpoints: POST https://demo.example/api/settings/profile [fetch; custom header: X-CSRF-Token; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.

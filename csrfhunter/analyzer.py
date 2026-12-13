@@ -119,6 +119,7 @@ class _Parser(HTMLParser):
     def __init__(self, base):
         super().__init__(convert_charrefs=True); self.base=base
         self.forms=[]; self.links=[]; self.metas=[]; self._cur=None
+        self.scripts=[]; self._script=None
     def handle_starttag(self, tag, attrs):
         a=dict(attrs)
         if tag=="form":
@@ -133,9 +134,19 @@ class _Parser(HTMLParser):
             if name in META_TOKEN_NAMES or name in META_PARAM_NAMES \
                     or "csrf" in name or "xsrf" in name:
                 self.metas.append({"name":name,"content":a.get("content") or ""})
+        elif tag=="script":
+            src=a.get("src")
+            self._script={"src":urljoin(self.base, src) if src else "",
+                          "text":""}
+            self.scripts.append(self._script)
+    def handle_data(self, data):
+        if self._script is not None:
+            self._script["text"]+=data
     def handle_endtag(self, tag):
         if tag=="form" and self._cur is not None:
             self.forms.append(self._cur); self._cur=None
+        elif tag=="script":
+            self._script=None
 
 def _parse(html, page_url):
     p=_Parser(page_url); p.feed(html or "")
@@ -155,6 +166,10 @@ def parse_meta_tokens(html, page_url=""):
     """CSRF <meta> tags on a page: [{name, content}] (content may be '')."""
     return [m for m in _parse(html, page_url).metas
             if m["name"] not in META_PARAM_NAMES]
+
+def parse_scripts(html, page_url=""):
+    """Script elements on a page: [{src (absolute, may be ''), text}]."""
+    return _parse(html, page_url).scripts
 
 # --- token strength -------------------------------------------------------
 
@@ -235,6 +250,24 @@ def _token_in_url(form):
     return None
 
 SEV_WEIGHT={"critical":25,"high":15,"medium":8,"low":3,"info":1}
+SEVERITIES=("critical","high","medium","low","info")
+SEVERITY_ORDER={name:i for i,name in enumerate(SEVERITIES)}
+
+def redact_url_tokens(url):
+    """Public alias: replace token-looking query values with REDACTED."""
+    return _redact_url_tokens(url or "")
+
+def meets_severity_threshold(findings, threshold):
+    """True if any finding is at `threshold` severity or higher (for CI)."""
+    if threshold not in SEVERITY_ORDER:
+        raise ValueError(f"unknown severity: {threshold!r} "
+                         f"(expected one of {', '.join(SEVERITIES)})")
+    limit=SEVERITY_ORDER[threshold]
+    return any(SEVERITY_ORDER.get(f.severity, len(SEVERITIES))<=limit
+               for f in findings)
+
+def sort_findings(findings):
+    return sorted(findings, key=lambda x: SEVERITY_ORDER.get(x.severity, 9))
 
 def analyze_form(form):
     """Return findings for one form (static heuristics)."""
@@ -366,20 +399,448 @@ def score(findings):
     grade="A" if s>=90 else "B" if s>=75 else "C" if s>=60 else "D" if s>=40 else "F"
     return s, grade
 
+# --- JSON API endpoint signals (static, heuristic) -------------------------
+#
+# Endpoints are discovered from inline/external script *text* only; no
+# request is ever sent to them, and certainly no state-changing one. A
+# call site shows what the client sends, not what the server requires:
+# a missing custom header here does not prove the server accepts requests
+# without one, and a present header does not prove the server checks it.
+# Findings below are therefore notes for manual verification, never a
+# confirmed vulnerability.
+
+SIMPLE_CONTENT_TYPES=("text/plain","application/x-www-form-urlencoded",
+                      "multipart/form-data")
+_HEADER_RE=re.compile(r"""['"](X-[A-Za-z0-9][A-Za-z0-9-]*|Authorization|Content-Type)['"]\s*:""", re.I)
+_STR=r"""(?:'([^'\\]*)'|"([^"\\]*)"|`([^`\\]*)`)"""
+
+@dataclass
+class JsonEndpoint:
+    page_url: str
+    url: str                      # absolute, token query values redacted
+    method: str = "UNKNOWN"
+    source: str = "string"        # fetch/axios/ajax/xhr/string
+    custom_headers: list = field(default_factory=list)
+    content_type: str = ""        # observed or framework-default inferred
+    content_type_inferred: bool = False
+    credentials: bool = False     # credentials:'include'/withCredentials
+    same_origin: bool = True
+    def to_dict(self): return asdict(self)
+    @property
+    def sensitive(self):
+        tokens=[t for t in re.split(r"[^a-z]+", urlparse(self.url).path.lower()) if t]
+        return bool(set(tokens) & (set(SENSITIVE) | ACTION_VERBS))
+
+def _call_text(text, open_paren):
+    """Source of a call, from '(' to its matching ')' (string-aware, capped)."""
+    depth=0; quote=None; i=open_paren
+    while i<min(len(text), open_paren+4000):
+        ch=text[i]
+        if quote:
+            if ch=="\\" : i+=1
+            elif ch==quote: quote=None
+        elif ch in "'\"`": quote=ch
+        elif ch in "([{" : depth+=1
+        elif ch in ")]}":
+            depth-=1
+            if depth==0: return text[open_paren:i+1]
+        i+=1
+    return text[open_paren:open_paren+4000]
+
+def _first_str(groups):
+    return next((g for g in groups if g is not None), "")
+
+def _opt_str(call, keys):
+    for key in keys:
+        m=re.search(r"\b"+key+r"""\s*:\s*""" + _STR, call)
+        if m: return _first_str(m.groups())
+    return ""
+
+def _headers_in(call):
+    names=[]
+    for m in _HEADER_RE.finditer(call):
+        name=m.group(1)
+        if name.lower() not in ("content-type",) and name not in names:
+            names.append(name)
+    if re.search(r"(?<![\w-])Authorization\s*:", call) and \
+            not any(n.lower()=="authorization" for n in names):
+        names.append("Authorization")
+    return names
+
+def _default_headers(text):
+    """Custom headers set globally (axios.defaults / $.ajaxSetup)."""
+    names=[]
+    for m in re.finditer(r"(?:axios\.defaults|\$\.ajaxSetup|jQuery\.ajaxSetup)", text):
+        window=text[m.start():m.start()+600]
+        found=_headers_in(window)
+        # axios.defaults.headers.common['X-CSRF-Token'] = ...
+        found+=re.findall(r"\[\s*['\"](X-[A-Za-z0-9][A-Za-z0-9-]*)['\"]\s*\]\s*=",
+                          window)
+        for name in found:
+            if name not in names: names.append(name)
+    return names
+
+def _endpoint(page_url, base_url, raw_url, method, source, call, defaults):
+    raw=(raw_url or "").strip()
+    if not raw or raw.startswith(("data:","javascript:","blob:","#")):
+        return None
+    raw=re.sub(r"\$\{[^}]*\}", "{param}", raw)   # template literal segment
+    url=urljoin(base_url or page_url, raw)
+    if urlparse(url).scheme not in ("http","https"):
+        return None
+    headers=_headers_in(call)
+    for name in defaults:
+        if name not in headers: headers.append(name)
+    ctype=_opt_str(call, ("contentType",))
+    if not ctype:
+        m=re.search(r"""['"]Content-Type['"]\s*:\s*""" + _STR, call, re.I)
+        ctype=_first_str(m.groups()) if m else ""
+    inferred=False
+    if not ctype:
+        # Framework/browser defaults, labelled as inferred in reports.
+        if source=="axios" and method in MUTATING_METHODS:
+            ctype, inferred="application/json", True
+        elif re.search(r"\bFormData\b", call):
+            ctype, inferred="multipart/form-data", True
+        elif re.search(r"\bURLSearchParams\b", call):
+            ctype, inferred="application/x-www-form-urlencoded", True
+        elif source=="fetch" and re.search(r"\bbody\s*:", call):
+            # A string body (incl. JSON.stringify) defaults to text/plain,
+            # a CORS-simple type, unless a header above says otherwise.
+            ctype, inferred="text/plain", True
+        elif source=="ajax" and method in MUTATING_METHODS:
+            ctype, inferred="application/x-www-form-urlencoded", True
+    po, uo=urlparse(page_url), urlparse(url)
+    return JsonEndpoint(
+        page_url=page_url, url=_redact_url_tokens(url),
+        method=(method or "UNKNOWN").upper(), source=source,
+        custom_headers=headers,
+        content_type=ctype.split(";")[0].strip().lower(),
+        content_type_inferred=inferred,
+        credentials=bool(re.search(
+            r"credentials\s*:\s*['\"]include['\"]|withCredentials\s*:\s*true", call)),
+        same_origin=(po.scheme.lower(), po.netloc.lower()) ==
+                    (uo.scheme.lower(), uo.netloc.lower()))
+
+def _discover_in_text(page_url, base_url, text):
+    out=[]; defaults=_default_headers(text)
+    def add(ep):
+        if ep is not None: out.append(ep)
+    # fetch(url, {...})
+    for m in re.finditer(r"\bfetch\s*\(\s*"+_STR, text):
+        call=_call_text(text, text.index("(", m.start()))
+        add(_endpoint(page_url, base_url, _first_str(m.groups()),
+                      _opt_str(call, ("method",)) or "GET", "fetch", call, defaults))
+    # axios.post(url, ...) / axios(url, ...) / axios({url, method, ...})
+    for m in re.finditer(r"\baxios\s*(?:\.\s*(get|post|put|patch|delete|request))?\s*\(", text):
+        call=_call_text(text, text.index("(", m.start()))
+        verb=(m.group(1) or "").upper()
+        url=_opt_str(call, ("url",))
+        if not url:
+            sm=re.search(r"\(\s*"+_STR, call)
+            url=_first_str(sm.groups()) if sm else ""
+        method=verb if verb and verb!="REQUEST" else (_opt_str(call, ("method",)) or "GET")
+        add(_endpoint(page_url, base_url, url, method, "axios", call, defaults))
+    # $.ajax({url, type/method, contentType, headers}) / $.post(url, ...)
+    for m in re.finditer(r"(?:\$|jQuery)\s*\.\s*(ajax|post|get|getJSON)\s*\(", text):
+        call=_call_text(text, text.index("(", m.start()))
+        if m.group(1)=="ajax":
+            url=_opt_str(call, ("url",))
+            method=_opt_str(call, ("type","method")) or "GET"
+        else:
+            sm=re.search(r"\(\s*"+_STR, call)
+            url=_first_str(sm.groups()) if sm else ""
+            method="POST" if m.group(1)=="post" else "GET"
+        add(_endpoint(page_url, base_url, url, method, "ajax", call, defaults))
+    # xhr.open(method, url) + following setRequestHeader(...) calls
+    for m in re.finditer(r"\.\s*open\s*\(\s*"+_STR+r"\s*,\s*"+_STR, text):
+        method=_first_str(m.groups()[:3]); url=_first_str(m.groups()[3:])
+        tail=text[m.end():m.end()+800]
+        nxt=re.search(r"\.\s*open\s*\(", tail)
+        if nxt: tail=tail[:nxt.start()]
+        headers=[h for h in re.findall(
+            r"setRequestHeader\s*\(\s*['\"]([^'\"]+)['\"]", tail)
+            if h.lower()!="content-type"]
+        ctm=re.search(r"setRequestHeader\s*\(\s*['\"]Content-Type['\"]\s*,\s*"+_STR,
+                      tail, re.I)
+        call=tail
+        if ctm: call+=" contentType:'"+_first_str(ctm.groups())+"'"
+        ep=_endpoint(page_url, base_url, url, method, "xhr", call, defaults)
+        if ep is not None:
+            for h in headers:
+                if h not in ep.custom_headers: ep.custom_headers.append(h)
+            add(ep)
+    # Bare /api/... or *.json string literals: inventory only, method unknown.
+    known={(e.method, e.url) for e in out}
+    for m in re.finditer(_STR, text):
+        raw=_first_str(m.groups())
+        path=urlparse(raw).path
+        if ("/api/" in path and len(path)>5) or path.endswith(".json"):
+            ep=_endpoint(page_url, base_url, raw, "UNKNOWN", "string", "", [])
+            if ep is not None and not any(e.url==ep.url for e in out) \
+                    and (ep.method, ep.url) not in known:
+                out.append(ep)
+    return out
+
+def discover_json_endpoints(html, page_url, scripts=None):
+    """Candidate JSON/API endpoints from a page and its scripts (static).
+
+    `scripts` is an optional list of {url, content|text} dicts or plain
+    strings (external script bodies the caller fetched). Inline <script>
+    text is always scanned. No request is sent to any endpoint found.
+    """
+    texts=[(page_url, s["text"]) for s in parse_scripts(html, page_url)
+           if s.get("text")]
+    for s in scripts or []:
+        if isinstance(s, str):
+            texts.append((page_url, s))
+        elif isinstance(s, dict):
+            texts.append((s.get("url") or page_url,
+                          s.get("content") or s.get("text") or ""))
+    endpoints=[]; seen=set()
+    for base_url, text in texts:
+        for ep in _discover_in_text(page_url, base_url, text):
+            key=(ep.method, ep.url, ep.source)
+            if key not in seen:
+                seen.add(key); endpoints.append(ep)
+    return endpoints[:50]
+
+_JSON_LIMIT=("Static signal only: the call site shows what the client sends, "
+             "not what the server requires, and no request was sent to verify "
+             "it. Confirm manually with a test account before reporting.")
+
+def analyze_json_endpoints(endpoints, page_url=""):
+    """Heuristic protection-signal notes for discovered JSON endpoints."""
+    out=[]
+    if not endpoints: return out
+    page_url=page_url or endpoints[0].page_url
+    listed=[]
+    for ep in endpoints[:8]:
+        signals=[]
+        if ep.custom_headers:
+            signals.append("custom header: "+", ".join(ep.custom_headers))
+        if ep.content_type:
+            signals.append("content-type: "+ep.content_type+
+                           (" (inferred default)" if ep.content_type_inferred else ""))
+        if ep.credentials: signals.append("credentials: include")
+        if not ep.same_origin: signals.append("cross-origin")
+        listed.append(f"{ep.method} {ep.url} [{ep.source}"+
+                      ("; "+"; ".join(signals) if signals else "")+"]")
+    if len(endpoints)>8:
+        listed.append(f"…and {len(endpoints)-8} more")
+    out.append(Finding(
+        "csrf-json-endpoints-discovered",
+        "JSON/API endpoints discovered in scripts (heuristic inventory)",
+        "info", page_url, page_url,
+        "Candidate endpoints: "+" | ".join(listed)+". "+_JSON_LIMIT,
+        "Review each state-changing endpoint for a custom-header/token "
+        "requirement or strict Content-Type enforcement server-side."))
+    for ep in endpoints:
+        path=urlparse(ep.url).path
+        verb=next((t for t in re.split(r"[^a-z]+", path.lower())
+                   if t in ACTION_VERBS), None)
+        if ep.method=="GET" and verb:
+            out.append(Finding(
+                "csrf-json-get-state-change",
+                "State-changing JSON endpoint via GET",
+                "medium" if ep.custom_headers else "high",
+                page_url, ep.url,
+                f"Script calls GET {ep.url}, whose path suggests a '{verb}' "
+                "operation. A top-level cross-site navigation can trigger a "
+                "GET with Lax cookies attached. "+_JSON_LIMIT,
+                "Use a mutating method with an anti-CSRF token or a required "
+                "custom header for state changes."))
+            continue
+        if ep.method not in MUTATING_METHODS or ep.custom_headers:
+            continue
+        if ep.content_type in SIMPLE_CONTENT_TYPES:
+            out.append(Finding(
+                "csrf-json-simple-content-type",
+                "Mutating JSON call with simple Content-Type and no custom header",
+                "high" if ep.sensitive else "medium",
+                page_url, ep.url,
+                f"{ep.method} {ep.url} is called with Content-Type "
+                f"{ep.content_type}"+(" (inferred default)" if ep.content_type_inferred else "")+
+                " and no custom header (X-Requested-With / token header) at "
+                "the call site. Simple content types can be sent cross-origin "
+                "without a CORS preflight, so if the server also accepts "
+                "them without a token/header check this is CSRF-able. "+
+                _JSON_LIMIT,
+                "Require a custom header or anti-CSRF token server-side, and "
+                "reject simple Content-Types on JSON endpoints."))
+        elif ep.content_type=="application/json":
+            out.append(Finding(
+                "csrf-json-content-type-reliance",
+                "Mutating JSON call relies on Content-Type enforcement (unverified)",
+                "info", page_url, ep.url,
+                f"{ep.method} {ep.url} sends application/json with no custom "
+                "header at the call site. That triggers a CORS preflight "
+                "cross-origin, but only protects if the server rejects the "
+                "same body sent as text/plain. "+_JSON_LIMIT,
+                "Verify the server rejects simple Content-Types here, or "
+                "require a custom header / anti-CSRF token as well."))
+        else:
+            out.append(Finding(
+                "csrf-json-no-custom-header",
+                "Mutating JSON call with no custom-header signal",
+                "low", page_url, ep.url,
+                f"{ep.method} {ep.url} shows no custom header "
+                "(X-Requested-With / token header) and no Content-Type signal "
+                "at the call site, so its CSRF defense cannot be seen "
+                "statically. "+_JSON_LIMIT,
+                "Require a custom header or anti-CSRF token server-side and "
+                "verify it is actually checked."))
+    return out
+
+# --- token rotation across two fetches -------------------------------------
+
+def _page_tokens(html, page_url):
+    """{token name: (value, source)} from form fields and <meta> tags."""
+    parsed=_parse(html, page_url); tokens={}
+    for f in parsed.forms:
+        tok=f.token_field
+        if tok is not None and tok.get("name"):
+            tokens[tok["name"]]=(tok.get("value") or "", "form field")
+    for m in parsed.metas:
+        if m["name"] not in META_PARAM_NAMES:
+            tokens.setdefault(m["name"], (m.get("content") or "", "meta tag"))
+    return tokens
+
+def check_token_rotation(first_html, second_html, page_url=""):
+    """Compare CSRF tokens across two consecutive fetches of one page.
+
+    Returns (observations, findings). Observations are dicts
+    {name, source, status} with status rotated/static/absent/empty/
+    appeared/disappeared; token *values* are never included. A static
+    token is not a vulnerability by itself: per-session synchronizer
+    tokens are normally stable for the session by design. What matters
+    is that it is unpredictable, session-bound and validated, which two
+    GET fetches cannot prove.
+    """
+    first=_page_tokens(first_html, page_url)
+    second=_page_tokens(second_html, page_url)
+    observations=[]; findings=[]
+    limit=("Two consecutive GET fetches only; this does not prove the "
+           "server validates the token or binds it to the session.")
+    if not first and not second:
+        observations.append({"name":"","source":"","status":"absent"})
+        findings.append(Finding(
+            "csrf-token-rotation-absent",
+            "No CSRF token found in either fetch (rotation not applicable)",
+            "info", page_url, page_url,
+            "Neither fetch of this page rendered a recognizable CSRF token "
+            "field or meta tag, so there is nothing to compare. Missing-token "
+            "findings, if any, are reported separately. "+limit,
+            "If this page performs state changes, add a per-session "
+            "anti-CSRF token; otherwise no action is needed."))
+        return observations, findings
+    for name in sorted(set(first) | set(second)):
+        in_first, in_second=name in first, name in second
+        source=(first.get(name) or second.get(name))[1]
+        if in_first and in_second:
+            v1, v2=first[name][0], second[name][0]
+            if not v1 and not v2:
+                status="empty"
+                title=f"CSRF token '{name}' empty in both fetches"
+                detail=(f"The {source} '{name}' rendered an empty value in "
+                        "both fetches. "+limit)
+            elif v1==v2:
+                status="static"
+                title=f"CSRF token '{name}' static across two fetches"
+                detail=(f"The {source} '{name}' had the same value "
+                        f"({len(v1)} chars, value withheld) in two "
+                        "consecutive fetches. That is expected for a "
+                        "per-session synchronizer token and is not a "
+                        "vulnerability by itself; it only matters if the "
+                        "value is predictable, shared between sessions, or "
+                        "never rotated on login. "+limit)
+            else:
+                status="rotated"
+                title=f"CSRF token '{name}' rotated between fetches"
+                detail=(f"The {source} '{name}' changed value between two "
+                        "consecutive fetches (values withheld), consistent "
+                        "with per-request/per-render rotation. "+limit)
+        elif in_second:
+            status="appeared"
+            title=f"CSRF token '{name}' appeared only in the second fetch"
+            detail=(f"The {source} '{name}' was absent from the first fetch "
+                    "and present in the second; the page may render "
+                    "conditionally. "+limit)
+        else:
+            status="disappeared"
+            title=f"CSRF token '{name}' disappeared in the second fetch"
+            detail=(f"The {source} '{name}' was present in the first fetch "
+                    "and absent from the second; the page may render "
+                    "conditionally. "+limit)
+        observations.append({"name":name,"source":source,"status":status})
+        findings.append(Finding(
+            "csrf-token-rotation-"+status, title, "info",
+            page_url, page_url, detail,
+            "Keep tokens unpredictable and session-bound, and rotate them "
+            "at least on login / privilege change."))
+    return observations, findings
+
+# --- SameSite=Lax context ---------------------------------------------------
+
+def analyze_samesite_lax_context(set_cookie_headers, page_url="",
+                                 get_state_change=False):
+    """Info note when Lax (explicit or browser default) is the only visible
+    defense for a state-changing GET on the same page.
+
+    Lax withholds the cookie on cross-site subresource/POST requests, but
+    still sends it on top-level GET navigations, so it does not stop a
+    top-level GET CSRF. (Chrome additionally allows Lax cookies on
+    cross-site POSTs for roughly two minutes after the cookie is set —
+    the Lax+POST window — which is browser-dependent.)
+    """
+    if not get_state_change:
+        return []
+    out=[]
+    for raw in set_cookie_headers or []:
+        name, attrs=_parse_set_cookie(raw)
+        if not name or not is_session_cookie(name):
+            continue
+        samesite=(attrs.get("samesite") or "").lower()
+        if samesite not in ("lax", ""):
+            continue
+        how=("SameSite=Lax" if samesite=="lax"
+             else "no SameSite attribute (browsers default to Lax)")
+        out.append(Finding(
+            "cookie-samesite-lax-get-window",
+            "SameSite=Lax does not cover top-level GET state changes",
+            "info", page_url, page_url,
+            f"Session cookie '{name}' uses {how}, and this page exposes a "
+            "state-changing GET without a token. Lax still sends the cookie "
+            "on top-level cross-site GET navigations, so Lax alone does not "
+            "protect that GET; Chrome also sends freshly set Lax cookies on "
+            "cross-site POSTs for about two minutes (Lax+POST window, "
+            "browser-dependent). This is a context note, not a separate "
+            "vulnerability.",
+            "Require an anti-CSRF token (or SameSite=Strict) for "
+            "state-changing requests; do not rely on Lax alone for GETs "
+            "with side effects."))
+    return out
+
 def analyze_pages(pages):
-    """pages: list of {url, html, set_cookie:[...]} -> (forms, findings)"""
+    """pages: list of {url, html, set_cookie:[...], scripts?:[...]}
+    -> (forms, findings)"""
     from .poc import generate_poc
     forms=[]; findings=[]
     for pg in pages:
         parsed=_parse(pg.get("html",""), pg["url"])
         fs=parsed.forms; forms+=fs
+        page_findings=[]
         for f in fs:
             ff=analyze_form(f)
             for x in ff:
                 if x.id in ("csrf-missing-token","csrf-get-state-change",
                             "csrf-password-no-token","csrf-method-override-no-token"):
                     x.poc=generate_poc(f)
-            findings+=ff
+            page_findings+=ff
+        endpoints=discover_json_endpoints(pg.get("html",""), pg["url"],
+                                          pg.get("scripts"))
+        page_findings+=analyze_json_endpoints(endpoints, pg["url"])
+        findings+=page_findings
         findings+=analyze_meta_tokens(
             [m for m in parsed.metas if m["name"] not in META_PARAM_NAMES], pg["url"])
         seen_links=set()
@@ -394,6 +855,10 @@ def analyze_pages(pages):
                         "URLs leak via logs, browser history and Referer headers.",
                         "Send tokens in the request body or a header, never in the URL; rotate any token that has appeared in one."))
         findings+=analyze_cookies(pg.get("set_cookie",[]), pg["url"])
-    order={"critical":0,"high":1,"medium":2,"low":3,"info":4}
-    findings.sort(key=lambda x:order.get(x.severity,9))
-    return forms, findings
+        get_state_change=any(
+            x.id in ("csrf-get-state-change","csrf-json-get-state-change")
+            for x in page_findings)
+        findings+=analyze_samesite_lax_context(
+            pg.get("set_cookie",[]), pg["url"],
+            get_state_change=get_state_change)
+    return forms, sort_findings(findings)
