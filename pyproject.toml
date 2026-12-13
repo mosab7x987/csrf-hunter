@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "csrf-hunter"
-version = "1.5.0"
-description = "Authorized CSRF auditor: bounded parallel same-origin crawl, form/JSON-API/GraphQL signal checks, custom detection rules, TOML config, token/SameSite/Origin analysis, token-rotation check, report diff, SARIF output, interactive HTML report, HTML PoC drafts"
+version = "1.6.0"
+description = "Authorized CSRF auditor: bounded parallel same-origin crawl, form/JSON-API/GraphQL signal checks, per-finding confidence levels, custom detection rules, TOML config, adjustable resource limits, token/SameSite/Origin analysis, token-rotation check, report diff, SARIF output, interactive HTML report, HTML PoC drafts, synthetic accuracy benchmarks"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}

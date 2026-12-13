@@ -5,6 +5,8 @@ Example (see examples/csrf-hunter.toml)::
     max_pages = 50
     max_depth = 3
     concurrency = 8
+    timeout = 10.0          # seconds per request, 0.1-120
+    max_page_bytes = 2000000
     fail_on = "high"
     check_token_rotation = true
     cookie_env = "CSRF_HUNTER_SESSION_COOKIE"   # variable NAME only
@@ -25,7 +27,7 @@ Rules of the format, enforced strictly:
 - Command-line flags always override config values.
 """
 from __future__ import annotations
-import re
+import math, re
 from .analyzer import SEVERITIES
 
 # key -> (kind, low, high) ; kind: int / bool / severity / path / env_name
@@ -34,6 +36,8 @@ CONFIG_KEYS = {
     "max_depth": ("int", 0, 10),
     "max_scripts": ("int", 0, 200),
     "concurrency": ("int", 1, 32),
+    "timeout": ("number", 0.1, 120),
+    "max_page_bytes": ("int", 1024, 50_000_000),
     "fail_on": ("severity", None, None),
     "diff_fail_on": ("severity", None, None),
     "check_token_rotation": ("bool", None, None),
@@ -69,7 +73,17 @@ def validate_config(parsed, where="config"):
             raise ValueError(f"{where}: unknown key '{key}' (allowed: "
                              f"{', '.join(sorted(CONFIG_KEYS))})")
         kind, low, high = CONFIG_KEYS[key]
-        if kind == "int":
+        if kind == "number":
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                raise ValueError(f"{where}: '{key}' must be a finite "
+                                 f"number, got {value!r}")
+            if not low <= value <= high:
+                raise ValueError(f"{where}: '{key}' must be between "
+                                 f"{low} and {high}, got {value}")
+            value = float(value)
+        elif kind == "int":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{where}: '{key}' must be an integer, "
                                  f"got {value!r}")

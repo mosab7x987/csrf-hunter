@@ -13,10 +13,13 @@ def should_fail(findings, threshold):
 
 def summary(forms, findings):
     s,g=score(findings)
-    counts={}
-    for f in findings: counts[f.severity]=counts.get(f.severity,0)+1
+    counts={}; confidence={}
+    for f in findings:
+        counts[f.severity]=counts.get(f.severity,0)+1
+        level=getattr(f,"confidence","") or "needs-review"
+        confidence[level]=confidence.get(level,0)+1
     return {"forms":len(forms),"findings":len(findings),"by_severity":counts,
-            "score":s,"grade":g}
+            "by_confidence":confidence,"score":s,"grade":g}
 
 def terminal(forms, findings, target):
     sm=summary(forms,findings)
@@ -25,14 +28,19 @@ def terminal(forms, findings, target):
     for f in findings:
         lines.append(f"[{f.severity.upper():8}] {f.title} — {f.action or f.page_url}")
         lines.append(f"           {f.detail}")
+        lines.append(f"           Confidence: {getattr(f,'confidence','needs-review')}"
+                     f" — {getattr(f,'confidence_reason','')}")
+        lines.append(f"           Verify: {getattr(f,'verification','')}")
         lines.append(f"           Fix: {f.recommendation}")
     if not findings: lines.append("No CSRF issues found. Nice work.")
     return "\n".join(lines)
 
 # Version of the JSON report structure itself (not the tool version).
 # Bump the major part on breaking field changes, the minor part on
-# additive ones, so consumers can gate on it.
-SCHEMA_VERSION="1.0"
+# additive ones, so consumers can gate on it. 1.1 (v1.6.0) added the
+# per-finding confidence/confidence_reason/verification fields and
+# summary.by_confidence; 1.0 reports remain valid diff inputs.
+SCHEMA_VERSION="1.1"
 
 def to_json(forms, findings, target, diff=None):
     report={"tool":"CSRF Hunter","version":__version__,
@@ -64,6 +72,8 @@ def _diff_entry(d, previous_severity=None):
            "severity":d.get("severity",""),
            "page_url":redact_url_tokens(d.get("page_url","")),
            "action":redact_url_tokens(d.get("action",""))}
+    if d.get("confidence"):
+        entry["confidence"]=d["confidence"]
     if previous_severity is not None \
             and previous_severity!=entry["severity"]:
         entry["previous_severity"]=previous_severity
@@ -162,6 +172,10 @@ def format_diff(diff, limit=50):
 
 _SARIF_LEVEL={"critical":"error","high":"error","medium":"warning",
               "low":"note","info":"note"}
+# SARIF rule precision from the finding confidence model: confirmed
+# conditions are high-precision, needs-review prompts are low.
+_SARIF_PRECISION={"confirmed":"high","likely":"medium",
+                  "needs-review":"low"}
 
 def to_sarif(forms, findings, target):
     """SARIF 2.1.0 log for CI/code-scanning upload.
@@ -184,7 +198,9 @@ def to_sarif(forms, findings, target):
                 "defaultConfiguration":{"level":level},
                 "properties":{"tags":["security","csrf"],
                               "severity":f.severity,
-                              "precision":"medium"},
+                              "confidence":getattr(f,"confidence","needs-review"),
+                              "precision":_SARIF_PRECISION.get(
+                                  getattr(f,"confidence",""),"low")},
             }
         uri=redact_url_tokens(f.action or f.page_url or target)
         fingerprint=hashlib.sha256(
@@ -197,6 +213,9 @@ def to_sarif(forms, findings, target):
                 "artifactLocation":{"uri":uri}}}],
             "partialFingerprints":{"csrfHunter/v1":fingerprint},
             "properties":{"severity":f.severity,
+                          "confidence":getattr(f,"confidence","needs-review"),
+                          "confidenceReason":getattr(f,"confidence_reason",""),
+                          "verification":getattr(f,"verification",""),
                           "recommendation":f.recommendation,
                           "pageUrl":redact_url_tokens(f.page_url)},
         })
@@ -250,14 +269,24 @@ def to_html(forms, findings, target):
         page = redact_url_tokens(f.page_url)
         poc = (f"<details><summary>HTML PoC draft</summary>"
                f"<pre>{_h.escape(f.poc)}</pre></details>") if f.poc else ""
-        search_text = " ".join([f.id, f.title, sev, action, page,
-                                f.detail, f.recommendation]).lower()
-        rows += f"""<article class="card" data-severity="{sev}" data-search="{_h.escape(search_text, quote=True)}">
+        confidence = getattr(f, "confidence", "") or "needs-review"
+        if confidence not in ("confirmed", "likely", "needs-review"):
+            confidence = "needs-review"
+        reason = getattr(f, "confidence_reason", "") or ""
+        verification = getattr(f, "verification", "") or ""
+        search_text = " ".join([f.id, f.title, sev, confidence, action,
+                                page, f.detail, reason, verification,
+                                f.recommendation]).lower()
+        rows += f"""<article class="card" data-severity="{sev}" data-confidence="{confidence}" data-search="{_h.escape(search_text, quote=True)}">
         <span class="sev" style="background:{colors[sev]}">{sev.upper()}</span>
+        <span class="conf">confidence: {confidence}</span>
         <span class="fid mono">{_h.escape(f.id)}</span>
         <h3>{_h.escape(f.title)}</h3><p class="mono">{_h.escape(action)}</p>
         <p class="mono dim">Page: {_h.escape(page)}</p>
-        <p>{_h.escape(f.detail)}</p><p><b>Fix:</b> {_h.escape(f.recommendation)}</p>{poc}</article>"""
+        <p>{_h.escape(f.detail)}</p>
+        <p class="dim"><b>Confidence ({confidence}):</b> {_h.escape(reason)}</p>
+        <p class="dim"><b>Verify:</b> {_h.escape(verification)}</p>
+        <p><b>Fix:</b> {_h.escape(f.recommendation)}</p>{poc}</article>"""
     empty = '<p id="no-findings">No CSRF issues found.</p>' if not findings else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -269,6 +298,7 @@ body{{background:#0f172a;color:#e2e8f0;font-family:system-ui,Arial,sans-serif;ma
 .card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px;margin:14px 0}}
 .sev{{color:#0f172a;font-weight:800;padding:2px 10px;border-radius:999px;font-size:12px}}
 .fid{{margin-left:8px;font-size:12px}}
+.conf{{margin-left:8px;font-size:12px;border:1px solid #475569;border-radius:999px;padding:2px 10px;color:#cbd5e1}}
 .mono{{font-family:ui-monospace,monospace;color:#5eead4;word-break:break-all}}
 .dim{{color:#94a3b8;font-size:13px}}
 pre{{overflow:auto;background:#020617;padding:12px;border-radius:8px}}

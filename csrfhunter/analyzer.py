@@ -109,10 +109,221 @@ class Form:
             if t in ACTION_VERBS: return t
         return None
 
+# --- confidence model ------------------------------------------------------
+#
+# Every finding carries one of three confidence levels. The level rates
+# how directly the *reported condition* was observed, not whether the
+# issue is exploitable end-to-end (a static tool cannot prove that):
+#
+# - "confirmed":    the condition was directly observed in the fetched
+#                   HTML / Set-Cookie headers (e.g. no token field is
+#                   rendered, a cookie has no SameSite attribute).
+#                   Server-side checks the page does not show (Origin
+#                   validation, a WAF rule) can still mitigate it.
+# - "likely":       a strong static signal whose risk depends on unseen
+#                   server behaviour or on a heuristic (token-strength
+#                   estimate, a verb in a GET action, a simple
+#                   Content-Type call site).
+# - "needs-review": inventory/context notes, mitigating signals,
+#                   operator-defined rules and other prompts for manual
+#                   verification; not, by themselves, a vulnerability.
+#
+# Each finding also carries `confidence_reason` (why this level) and
+# `verification` (how to confirm or refute it manually, authorized
+# test account only). `recommendation` remains the fix.
+
+CONFIDENCE_LEVELS = ("confirmed", "likely", "needs-review")
+
+_VERIFY_FORM = ("With an authorized test account, submit the form "
+                "cross-site (or replay it without/with a wrong token) "
+                "and check whether the state change is rejected; also "
+                "check whether the server validates Origin/Referer.")
+_VERIFY_HEADER = ("With an authorized test account, replay the request "
+                  "without the custom header/token and with a simple "
+                  "Content-Type (text/plain) and check whether the "
+                  "server rejects it; confirm whether auth is "
+                  "cookie-based at all.")
+_VERIFY_COOKIE = ("Inspect the Set-Cookie header on login/session "
+                  "responses and confirm the attributes in the browser; "
+                  "check whether another cookie carries the session.")
+
+_CONFIDENCE = {
+    "csrf-missing-token": ("confirmed",
+        "No recognizable anti-CSRF token field is rendered in this "
+        "mutating form; that absence is directly observed. Unseen "
+        "server-side Origin/Referer checks could still mitigate it.",
+        _VERIFY_FORM),
+    "csrf-method-override-no-token": ("confirmed",
+        "A method-override field/query smuggles a mutating verb and no "
+        "token field is rendered; both are directly observed.",
+        _VERIFY_FORM),
+    "csrf-password-no-token": ("confirmed",
+        "A password field is rendered in a form with no token field; "
+        "directly observed.",
+        _VERIFY_FORM),
+    "csrf-empty-token": ("confirmed",
+        "The token is rendered with an empty value; directly observed.",
+        "With an authorized test account, submit with the token empty "
+        "and with it removed, and check whether the server rejects both."),
+    "csrf-token-in-url": ("confirmed",
+        "A token parameter (or a GET form that will append one) is "
+        "directly observed in a URL.",
+        "Check server/browser logs and Referer leakage for the URL, "
+        "then rotate the exposed token."),
+    "csrf-weak-token": ("likely",
+        "Token weakness is a heuristic over one rendered value "
+        "(length/pattern/estimated entropy), not a measurement of the "
+        "generator or of server-side validation.",
+        "Fetch the page in two separate sessions and compare tokens; "
+        "check length, uniqueness per session and rotation on login."),
+    "csrf-meta-token-only": ("likely",
+        "The page exposes a meta token but the form has no token field; "
+        "whether JavaScript injects it on this submission cannot be "
+        "seen statically.",
+        "Submit the form with JavaScript disabled and inspect the "
+        "request; check whether the server requires the token."),
+    "csrf-get-state-change": ("likely",
+        "A state-changing verb/sensitive field in a GET form is a "
+        "lexical signal; the endpoint's real side effects are unseen.",
+        "With an authorized test account, trigger the GET cross-site "
+        "(e.g. an <img> tag) and check whether state actually changes."),
+    "csrf-origin-unverified": ("needs-review",
+        "Absence of a token means protection may rest on Origin/Referer "
+        "checks that static analysis cannot see either way.",
+        "Replay the request with a cross-origin Origin/Referer using "
+        "an authorized test account and check for rejection."),
+    "cookie-no-samesite": ("confirmed",
+        "The Set-Cookie header for a session-like cookie has no "
+        "SameSite attribute; directly observed (name heuristic aside).",
+        _VERIFY_COOKIE),
+    "cookie-samesite-invalid": ("confirmed",
+        "The Set-Cookie header carries an invalid SameSite value; "
+        "directly observed.",
+        _VERIFY_COOKIE),
+    "cookie-samesite-none-insecure": ("confirmed",
+        "SameSite=None without Secure is directly observed in the "
+        "Set-Cookie header.",
+        _VERIFY_COOKIE),
+    "cookie-samesite-none": ("confirmed",
+        "SameSite=None with Secure is directly observed; it is a "
+        "context note (no SameSite defense), not a flaw by itself.",
+        _VERIFY_COOKIE),
+    "cookie-no-httponly": ("confirmed",
+        "The Set-Cookie header for a session-like cookie has no "
+        "HttpOnly attribute; directly observed.",
+        _VERIFY_COOKIE),
+    "cookie-samesite-lax-get-window": ("needs-review",
+        "Context note combining a Lax cookie with a GET signal; the "
+        "GET's real side effects are unverified.",
+        "Trigger the state-changing GET cross-site as a top-level "
+        "navigation with an authorized test account."),
+    "csrf-json-endpoints-discovered": ("needs-review",
+        "Heuristic inventory of call sites in script text; presence "
+        "of an endpoint is not a vulnerability.",
+        "Review each mutating endpoint's server-side token/header/"
+        "Content-Type requirements."),
+    "csrf-json-simple-content-type": ("likely",
+        "A mutating call site sends a CORS-simple Content-Type with no "
+        "custom header; whether the server accepts that cross-origin "
+        "without a token check is unseen.",
+        _VERIFY_HEADER),
+    "csrf-json-get-state-change": ("likely",
+        "A GET call site whose path suggests a state change; lexical "
+        "signal, real side effects unseen.",
+        "Trigger the GET cross-site with an authorized test account "
+        "and check whether state changes."),
+    "csrf-json-content-type-reliance": ("needs-review",
+        "application/json at the call site only protects if the "
+        "server rejects simple Content-Types, which is unseen.",
+        _VERIFY_HEADER),
+    "csrf-json-no-custom-header": ("needs-review",
+        "No custom-header or Content-Type signal is visible at the "
+        "call site, so the defense (if any) cannot be assessed "
+        "statically.",
+        _VERIFY_HEADER),
+    "csrf-json-custom-header-mitigation": ("needs-review",
+        "Mitigating signal: the client sends a custom header, but "
+        "that does not prove the server requires it.",
+        _VERIFY_HEADER),
+    "csrf-graphql-mutations-discovered": ("needs-review",
+        "Heuristic inventory of mutation strings in scripts; presence "
+        "of a mutation is not a vulnerability.",
+        "Review each mutation's server-side header/token/Content-Type "
+        "requirements and GET-mutation handling."),
+    "csrf-graphql-mutation-via-get": ("likely",
+        "A mutation is sent via GET at the call site; whether the "
+        "server executes GET mutations is unseen.",
+        "With an authorized test account, send the mutation via GET "
+        "cross-site and check whether it executes."),
+    "csrf-graphql-mutation-no-custom-header": ("needs-review",
+        "No custom header is visible at the call site/client setup; "
+        "server-side header, Content-Type or Authorization checks "
+        "are unseen. (Raised to 'likely' when a simple Content-Type "
+        "is observed.)",
+        _VERIFY_HEADER),
+    "csrf-graphql-custom-header-mitigation": ("needs-review",
+        "Mitigating signal: the client sends a custom header, but "
+        "that does not prove the server requires it.",
+        _VERIFY_HEADER),
+}
+
+def classify_confidence(finding_id, severity=""):
+    """(confidence, reason, verification) for a finding id.
+
+    Unknown ids (including operator custom rules and token-rotation
+    observations) default to needs-review: the tool has no basis to
+    rate them higher.
+    """
+    fid = finding_id or ""
+    if fid in _CONFIDENCE:
+        level, reason, verification = _CONFIDENCE[fid]
+        if fid == "csrf-graphql-mutation-no-custom-header" \
+                and severity == "medium":
+            return ("likely",
+                    "No custom header is visible and a CORS-simple "
+                    "Content-Type is observed at the call site, which "
+                    "can be sent cross-origin without a preflight; "
+                    "server-side checks are still unseen.",
+                    verification)
+        return level, reason, verification
+    if fid.startswith("csrf-token-rotation-"):
+        return ("needs-review",
+                "Observation from two consecutive GET fetches; it does "
+                "not show whether the server validates the token or "
+                "binds it to the session.",
+                "Compare tokens across separate sessions and before/"
+                "after login, and replay with a wrong token using an "
+                "authorized test account.")
+    if fid.startswith("custom-"):
+        return ("needs-review",
+                "Operator-defined pattern match over a name/path; the "
+                "tool cannot rate what the pattern means on this target.",
+                "Verify manually what the matched name/path does and "
+                "how it is protected.")
+    return ("needs-review",
+            "No confidence basis is defined for this finding id; "
+            "treat it as a prompt for manual verification.",
+            "Verify manually with an authorized test account before "
+            "reporting.")
+
 @dataclass
 class Finding:
     id: str; title: str; severity: str; page_url: str; action: str
     detail: str; recommendation: str; poc: str = ""
+    confidence: str = ""; confidence_reason: str = ""; verification: str = ""
+    def __post_init__(self):
+        if self.confidence and self.confidence not in CONFIDENCE_LEVELS:
+            raise ValueError(
+                f"unknown confidence: {self.confidence!r} (expected one "
+                f"of {', '.join(CONFIDENCE_LEVELS)})")
+        level, reason, verification = classify_confidence(
+            self.id, self.severity)
+        if not self.confidence:
+            self.confidence = level
+        if not self.confidence_reason:
+            self.confidence_reason = reason
+        if not self.verification:
+            self.verification = verification
     def to_dict(self): return asdict(self)
 
 class _Parser(HTMLParser):
@@ -123,8 +334,14 @@ class _Parser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a=dict(attrs)
         if tag=="form":
+            if self._cur is not None:
+                return  # browsers ignore a nested <form> start tag
+            method=(a.get("method") or "GET").strip().upper()
+            if method not in ("GET","POST","PUT","PATCH","DELETE",
+                              "HEAD","OPTIONS"):
+                method="GET"  # invalid method: browser default
             self._cur=Form(self.base, urljoin(self.base, a.get("action") or self.base),
-                           (a.get("method") or "GET").upper())
+                           method)
         elif tag in ("input","select","textarea") and self._cur is not None:
             self._cur.inputs.append({"name":a.get("name",""),"type":(a.get("type") or "text").lower(),"value":a.get("value","")})
         elif tag=="a" and a.get("href"):

@@ -3,46 +3,76 @@ Forms analyzed 5  Findings 15  Score 0/100  Grade F
 
 [CRITICAL] Missing anti-CSRF token — https://demo.example/account/email
            POST form to https://demo.example/account/email has no anti-CSRF token field (email).
+           Confidence: confirmed — No recognizable anti-CSRF token field is rendered in this mutating form; that absence is directly observed. Unseen server-side Origin/Referer checks could still mitigate it.
+           Verify: With an authorized test account, submit the form cross-site (or replay it without/with a wrong token) and check whether the state change is rejected; also check whether the server validates Origin/Referer.
            Fix: Add a per-session, unpredictable anti-CSRF token and validate it server-side on every state-changing request.
 [CRITICAL] Missing anti-CSRF token — https://demo.example/transfer
            POST form to https://demo.example/transfer has no anti-CSRF token field (amount, to_account).
+           Confidence: confirmed — No recognizable anti-CSRF token field is rendered in this mutating form; that absence is directly observed. Unseen server-side Origin/Referer checks could still mitigate it.
+           Verify: With an authorized test account, submit the form cross-site (or replay it without/with a wrong token) and check whether the state change is rejected; also check whether the server validates Origin/Referer.
            Fix: Add a per-session, unpredictable anti-CSRF token and validate it server-side on every state-changing request.
 [HIGH    ] State-changing action via GET — https://demo.example/account/delete
            GET form to https://demo.example/account/delete: its action suggests a 'delete' operation; a simple <img> tag can trigger it cross-site.
+           Confidence: likely — A state-changing verb/sensitive field in a GET form is a lexical signal; the endpoint's real side effects are unseen.
+           Verify: With an authorized test account, trigger the GET cross-site (e.g. an <img> tag) and check whether state actually changes.
            Fix: Use POST for state changes and require an anti-CSRF token.
 [HIGH    ] Mutating JSON call with simple Content-Type and no custom header — https://demo.example/api/account/email
            POST https://demo.example/api/account/email is called with Content-Type text/plain and no custom header (X-Requested-With / token header) at the call site. Simple content types can be sent cross-origin without a CORS preflight, so if the server also accepts them without a token/header check this is CSRF-able. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Confidence: likely — A mutating call site sends a CORS-simple Content-Type with no custom header; whether the server accepts that cross-origin without a token check is unseen.
+           Verify: With an authorized test account, replay the request without the custom header/token and with a simple Content-Type (text/plain) and check whether the server rejects it; confirm whether auth is cookie-based at all.
            Fix: Require a custom header or anti-CSRF token server-side, and reject simple Content-Types on JSON endpoints.
 [MEDIUM  ] Cookie without SameSite — https://demo.example/account
            Session cookie 'sessionid' is set without a SameSite attribute; browsers default to Lax, which still allows top-level GET CSRF.
+           Confidence: confirmed — The Set-Cookie header for a session-like cookie has no SameSite attribute; directly observed (name heuristic aside).
+           Verify: Inspect the Set-Cookie header on login/session responses and confirm the attributes in the browser; check whether another cookie carries the session.
            Fix: Set SameSite=Lax or Strict on session cookies (plus Secure and HttpOnly).
 [LOW     ] Origin/Referer validation unverified — https://demo.example/account/email
            No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
+           Confidence: needs-review — Absence of a token means protection may rest on Origin/Referer checks that static analysis cannot see either way.
+           Verify: Replay the request with a cross-origin Origin/Referer using an authorized test account and check for rejection.
            Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
 [LOW     ] Origin/Referer validation unverified — https://demo.example/transfer
            No token present, so protection depends entirely on Origin/Referer checks that cannot be confirmed statically.
+           Confidence: needs-review — Absence of a token means protection may rest on Origin/Referer checks that static analysis cannot see either way.
+           Verify: Replay the request with a cross-origin Origin/Referer using an authorized test account and check for rejection.
            Fix: Verify manually that the server rejects cross-origin Origin/Referer headers; do not rely on them as the only defense.
 [LOW     ] GraphQL mutation with no custom-header signal — https://demo.example/graphql
            Mutation DeleteAccount is sent to POST https://demo.example/graphql with no custom header (X-Requested-With / CSRF token header / Apollo-Require-Preflight) visible at the call site or in GraphQL client setup. If the server accepts cookie-authenticated mutations without a header/token check (and, for application/json, also accepts a simple Content-Type), this is CSRF-able. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Confidence: needs-review — No custom header is visible at the call site/client setup; server-side header, Content-Type or Authorization checks are unseen. (Raised to 'likely' when a simple Content-Type is observed.)
+           Verify: With an authorized test account, replay the request without the custom header/token and with a simple Content-Type (text/plain) and check whether the server rejects it; confirm whether auth is cookie-based at all.
            Fix: Require a custom header or anti-CSRF token server-side for mutations, reject simple Content-Types, and reject GET mutations.
 [LOW     ] Session cookie without HttpOnly — https://demo.example/account
            Cookie 'sessionid' lacks HttpOnly.
+           Confidence: confirmed — The Set-Cookie header for a session-like cookie has no HttpOnly attribute; directly observed.
+           Verify: Inspect the Set-Cookie header on login/session responses and confirm the attributes in the browser; check whether another cookie carries the session.
            Fix: Add HttpOnly to session cookies.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/account
            Candidate endpoints: POST https://demo.example/api/account/email [fetch; content-type: text/plain] | POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Confidence: needs-review — Heuristic inventory of call sites in script text; presence of an endpoint is not a vulnerability.
+           Verify: Review each mutating endpoint's server-side token/header/Content-Type requirements.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
 [INFO    ] Mutating JSON call relies on Content-Type enforcement (unverified) — https://demo.example/graphql
            POST https://demo.example/graphql sends application/json with no custom header at the call site. That triggers a CORS preflight cross-origin, but only protects if the server rejects the same body sent as text/plain. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Confidence: needs-review — application/json at the call site only protects if the server rejects simple Content-Types, which is unseen.
+           Verify: With an authorized test account, replay the request without the custom header/token and with a simple Content-Type (text/plain) and check whether the server rejects it; confirm whether auth is cookie-based at all.
            Fix: Verify the server rejects simple Content-Types here, or require a custom header / anti-CSRF token as well.
 [INFO    ] GraphQL mutations discovered in scripts (heuristic inventory) — https://demo.example/account
            Candidate mutations: mutation DeleteAccount -> POST https://demo.example/graphql [fetch; content-type: application/json]. Static signal only, not a confirmed vulnerability: no request was sent to the GraphQL endpoint, and script text cannot show whether the server requires a custom header or token, enforces application/json, or authenticates with Authorization instead of cookies. Confirm manually with a test account before reporting.
+           Confidence: needs-review — Heuristic inventory of mutation strings in scripts; presence of a mutation is not a vulnerability.
+           Verify: Review each mutation's server-side header/token/Content-Type requirements and GET-mutation handling.
            Fix: Review each mutation for a required custom header (e.g. Apollo-Require-Preflight or a CSRF token header), strict Content-Type enforcement, and rejection of GET mutations.
 [INFO    ] SameSite=Lax does not cover top-level GET state changes — https://demo.example/account
            Session cookie 'sessionid' uses no SameSite attribute (browsers default to Lax), and this page exposes a state-changing GET without a token. Lax still sends the cookie on top-level cross-site GET navigations, so Lax alone does not protect that GET; Chrome also sends freshly set Lax cookies on cross-site POSTs for about two minutes (Lax+POST window, browser-dependent). This is a context note, not a separate vulnerability.
+           Confidence: needs-review — Context note combining a Lax cookie with a GET signal; the GET's real side effects are unverified.
+           Verify: Trigger the state-changing GET cross-site as a top-level navigation with an authorized test account.
            Fix: Require an anti-CSRF token (or SameSite=Strict) for state-changing requests; do not rely on Lax alone for GETs with side effects.
 [INFO    ] JSON/API endpoints discovered in scripts (heuristic inventory) — https://demo.example/settings
            Candidate endpoints: POST https://demo.example/api/settings/profile [fetch; custom header: X-CSRF-Token; content-type: application/json]. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Confidence: needs-review — Heuristic inventory of call sites in script text; presence of an endpoint is not a vulnerability.
+           Verify: Review each mutating endpoint's server-side token/header/Content-Type requirements.
            Fix: Review each state-changing endpoint for a custom-header/token requirement or strict Content-Type enforcement server-side.
 [INFO    ] Mutating JSON call sends a custom header (mitigating signal) — https://demo.example/api/settings/profile
            POST https://demo.example/api/settings/profile sends a CSRF-specific header at the call site (X-CSRF-Token). A simple cross-origin request cannot set a custom header without triggering a CORS preflight, so *if* the server requires this header this is a real CSRF defense; the client sending it does not prove the server checks it. Static signal only: the call site shows what the client sends, not what the server requires, and no request was sent to verify it. Confirm manually with a test account before reporting.
+           Confidence: needs-review — Mitigating signal: the client sends a custom header, but that does not prove the server requires it.
+           Verify: With an authorized test account, replay the request without the custom header/token and with a simple Content-Type (text/plain) and check whether the server rejects it; confirm whether auth is cookie-based at all.
            Fix: Verify server-side that requests without the header are rejected; keep the header requirement on every state-changing endpoint.

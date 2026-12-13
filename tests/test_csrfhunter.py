@@ -186,8 +186,8 @@ def _json_ids(script, url="https://x.example/p"):
     eps=discover_json_endpoints(_page(script), url)
     return eps, [x.id for x in analyze_json_endpoints(eps, url)]
 
-def test_version_is_1_5_0():
-    assert __version__=="1.5.0"
+def test_version_is_1_6_0():
+    assert __version__=="1.6.0"
 
 def test_json_fetch_simple_content_type_no_custom_header():
     eps, found=_json_ids(
@@ -344,7 +344,7 @@ def test_sarif_structure_and_redaction():
     assert log["version"]=="2.1.0" and "sarif-2.1.0" in log["$schema"]
     run=log["runs"][0]
     driver=run["tool"]["driver"]
-    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.5.0"
+    assert driver["name"]=="CSRF Hunter" and driver["version"]=="1.6.0"
     rule_ids={r["id"] for r in driver["rules"]}
     assert rule_ids=={x.id for x in found}
     assert len(run["results"])==len(found)
@@ -1057,8 +1057,8 @@ def test_config_cookie_env_name_only(tmp_path=None):
 def test_json_schema_version():
     fs, found = analyze_pages(DEMO_PAGES)
     report = _json2.loads(to_json(fs, found, "demo"))
-    assert report["schema_version"] == SCHEMA_VERSION == "1.0"
-    assert report["version"] == "1.5.0"
+    assert report["schema_version"] == SCHEMA_VERSION == "1.1"
+    assert report["version"] == "1.6.0"
     assert report["tool"] == "CSRF Hunter" and report["findings"]
     # a token in the target URL is redacted
     report = _json2.loads(to_json([], [], f"https://x.example/?csrf_token={STRONG}"))

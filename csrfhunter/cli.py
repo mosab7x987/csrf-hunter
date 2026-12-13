@@ -161,6 +161,13 @@ def main(argv=None):
                         "(default: 4; 1 = sequential). Same-origin "
                         "only; the session cookie is still stripped "
                         "on cross-origin/downgrade redirects")
+    s.add_argument("--timeout",type=float,metavar="SECONDS",
+                   help="per-request timeout in seconds, 0.1-120 "
+                        "(default: 10)")
+    s.add_argument("--max-page-bytes",type=int,metavar="BYTES",
+                   help="max response body bytes read per page/script, "
+                        "1024-50000000 (default: 2000000); longer "
+                        "bodies are truncated, not read whole")
     s.add_argument("--cookie",help="session cookie for authenticated crawling "
                                    "(visible in shell history/process list; "
                                    "prefer --cookie-env)")
@@ -188,7 +195,8 @@ def main(argv=None):
             print(f"Error: {e}",file=sys.stderr); return 2
     # Validate CLI numeric options with the same ranges as the config.
     cli_numbers={k:getattr(a,k) for k in
-                 ("max_pages","max_depth","max_scripts","concurrency")
+                 ("max_pages","max_depth","max_scripts","concurrency",
+                  "timeout","max_page_bytes")
                  if a.cmd=="scan" and getattr(a,k) is not None}
     try:
         validate_config(cli_numbers, where="command line")
@@ -238,6 +246,9 @@ def main(argv=None):
                         max_depth=_resolve(a.max_depth,config,"max_depth",2),
                         max_scripts=_resolve(a.max_scripts,config,"max_scripts",20),
                         concurrency=_resolve(a.concurrency,config,"concurrency",4),
+                        timeout=_resolve(a.timeout,config,"timeout",10.0),
+                        max_page_bytes=_resolve(a.max_page_bytes,config,
+                                                "max_page_bytes",2_000_000),
                         cookie=cookie)
         except Exception as e:
             print(f"Error: crawl failed: {scrub_secrets(str(e), cookie)}",
@@ -247,8 +258,13 @@ def main(argv=None):
             # Two consecutive GET fetches of the same page; no state-changing
             # request is ever sent. Token values are never reported.
             try:
-                first=fetch(a.url,cookie=cookie)
-                second=fetch(a.url,cookie=cookie)
+                fetch_kw={"cookie":cookie,
+                          "timeout":_resolve(a.timeout,config,"timeout",10.0),
+                          "max_page_bytes":_resolve(
+                              a.max_page_bytes,config,"max_page_bytes",
+                              2_000_000)}
+                first=fetch(a.url,**fetch_kw)
+                second=fetch(a.url,**fetch_kw)
             except Exception as e:
                 print("Error: token-rotation fetch failed: "
                       f"{scrub_secrets(str(e), cookie)}",file=sys.stderr)
